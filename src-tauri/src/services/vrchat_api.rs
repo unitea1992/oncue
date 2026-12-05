@@ -44,6 +44,7 @@ impl VrchatApiService {
         user_id: &str,
         group_id: &str,
     ) -> Result<UserGroupInstancesResponse, AppError> {
+        ensure_path_segment(user_id)?;
         ensure_path_segment(group_id)?;
         let endpoint = format!("/users/{}/instances/groups/{}", user_id, group_id);
         let raw: serde_json::Value = self.get_json(&endpoint).await?;
@@ -76,8 +77,11 @@ impl VrchatApiService {
 
     /// 手動の確認・参加用。名前が空の会場だけ、詳細を1回取得して名前を補い、
     /// 取れなければワールド名で代える。監視（取り直しを覚えておく）とは別に、1回で結論を出す。
-    /// 詳細の取得に失敗しても、その会場はワールド名（無ければ名前なし）のままにする。
-    pub async fn fill_missing_names_once(&self, candidates: &mut [Candidate]) {
+    /// RateLimit/Auth/Forbiddenは即中断して呼び出し元へ伝播し、その他の失敗のみワールド名へフォールバックする。
+    pub async fn fill_missing_names_once(
+        &self,
+        candidates: &mut [Candidate],
+    ) -> Result<(), AppError> {
         for candidate in candidates.iter_mut() {
             if candidate.display_name.is_some() {
                 continue;
@@ -87,10 +91,12 @@ impl VrchatApiService {
                 .await
             {
                 Ok(probe) => probe.display_name,
+                Err(err) if is_abortable_name_lookup_error(&err) => return Err(err),
                 Err(_) => None,
             };
             candidate.display_name = name_or_world_name(probed, candidate.world_name.as_deref());
         }
+        Ok(())
     }
 
     /// 秘密を含めない診断用の試し取得。1GET + カレンダー取得を雛形エンドポイントの証跡にまとめる。
@@ -158,7 +164,7 @@ impl VrchatApiService {
     }
 
     pub async fn invite_myself(&self, world_id: &str, instance_id: &str) -> Result<(), AppError> {
-        let endpoint = format!("/invite/myself/to/{}:{}", world_id, instance_id);
+        let endpoint = build_invite_myself_endpoint(world_id, instance_id)?;
         let client = self.http_client.lock().await;
 
         #[derive(Deserialize)]
@@ -549,6 +555,30 @@ pub fn build_secret_free_diagnostic(
         )));
     }
     Ok(export)
+}
+
+/// 名前補完ループを即中断し呼び出し元へ伝播すべきエラー種別。
+pub(crate) fn is_abortable_name_lookup_error(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::RateLimit { .. } | AppError::Auth(_) | AppError::Forbidden(_)
+    )
+}
+
+/// セルフ招待先エンドポイントを構築する。`instance_id` には `~group(...)` 等が
+/// 含まれるため `world_id` にのみ `ensure_path_segment` を適用し、`instance_id` は URL エンコードする。
+fn build_invite_myself_endpoint(world_id: &str, instance_id: &str) -> Result<String, AppError> {
+    if world_id.is_empty() || instance_id.is_empty() {
+        return Err(AppError::InvalidInput(
+            "会場のIDが空のためセルフ招待を送信できません".to_string(),
+        ));
+    }
+    ensure_path_segment(world_id)?;
+    Ok(format!(
+        "/invite/myself/to/{}:{}",
+        urlencoding::encode(world_id),
+        urlencoding::encode(instance_id)
+    ))
 }
 
 /// URLパスへ埋め込むIDの検査。`/` `?` `#` `.` などでAPIの別エンドポイントへ
@@ -1038,5 +1068,125 @@ mod tests {
         let mut leaked = diagnostic_instance("wrld_test:12345");
         leaked.display_name = Some("auth=stolen-cookie-value".to_string());
         assert!(build_secret_free_diagnostic("grp_test", &[leaked], &[], true).is_err());
+    }
+
+    #[test]
+    fn invite_myself_endpoint_preserves_group_instance_and_guards_segments() {
+        let endpoint = build_invite_myself_endpoint(
+            "wrld_4432ea9b-729c-46e3-8eaf-846aa0a37fdd",
+            "12345~group(grp_12345678-1234-1234-1234-123456789012)~groupAccessType(public)~region(jp)",
+        )
+        .expect("group instance_id must be allowed");
+        assert!(
+            endpoint.starts_with("/invite/myself/to/wrld_4432ea9b-729c-46e3-8eaf-846aa0a37fdd:")
+        );
+        assert!(endpoint.contains("12345"));
+
+        // instance_id の特殊文字はパス構造を変えないようエンコードされる。
+        let encoded = build_invite_myself_endpoint("wrld_test", "123/../admin?x=1").unwrap();
+        assert!(!encoded.contains("/../"));
+        assert!(!encoded.contains('?'));
+        assert!(encoded.contains("%2F"));
+        assert!(encoded.contains("%3F"));
+
+        // world_id のパス構造破壊や空IDは拒否される。
+        assert!(build_invite_myself_endpoint("../other", "12345").is_err());
+        assert!(build_invite_myself_endpoint("", "12345").is_err());
+        assert!(build_invite_myself_endpoint("wrld_test", "").is_err());
+    }
+
+    #[tokio::test]
+    async fn get_group_instances_rejects_invalid_user_id() {
+        let client = Arc::new(Mutex::new(HttpClient::new().unwrap()));
+        let api = VrchatApiService::new(client);
+        let result = api
+            .get_group_instances_for_group("usr_x/../admin", "grp_test")
+            .await;
+        assert!(matches!(result, Err(AppError::InvalidInput(_))));
+    }
+
+    #[tokio::test]
+    async fn fill_missing_names_once_aborts_immediately_on_429_and_401() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for (status_line, expect_rate_limit) in [
+            ("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0", true),
+            ("HTTP/1.1 401 Unauthorized", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let server_hits = hits.clone();
+            let response = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    server_hits.fetch_add(1, Ordering::SeqCst);
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+
+            let http = Arc::new(Mutex::new(
+                HttpClient::with_base_url(format!("http://{}", addr)).unwrap(),
+            ));
+            let api = VrchatApiService::new(http);
+            let mut candidates = vec![
+                Candidate {
+                    location: "wrld_a:1~group(grp_test)".to_string(),
+                    instance_id: "1~group(grp_test)".to_string(),
+                    world_id: "wrld_a".to_string(),
+                    display_name: None,
+                    world_name: Some("World A".to_string()),
+                    member_count: 1,
+                    has_capacity_for_you: Some(true),
+                    is_full: Some(false),
+                    queue_enabled: Some(false),
+                    queue_size: Some(0),
+                    calendar_entry_id: None,
+                },
+                Candidate {
+                    location: "wrld_b:2~group(grp_test)".to_string(),
+                    instance_id: "2~group(grp_test)".to_string(),
+                    world_id: "wrld_b".to_string(),
+                    display_name: None,
+                    world_name: Some("World B".to_string()),
+                    member_count: 1,
+                    has_capacity_for_you: Some(true),
+                    is_full: Some(false),
+                    queue_enabled: Some(false),
+                    queue_size: Some(0),
+                    calendar_entry_id: None,
+                },
+            ];
+
+            let result = api.fill_missing_names_once(&mut candidates).await;
+            if expect_rate_limit {
+                assert!(matches!(result, Err(AppError::RateLimit { .. })));
+            } else {
+                assert!(matches!(result, Err(AppError::Auth(_))));
+            }
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "must abort loop after first error"
+            );
+            server.abort();
+        }
     }
 }

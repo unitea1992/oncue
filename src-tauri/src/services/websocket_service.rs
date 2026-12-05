@@ -1,5 +1,6 @@
 use crate::domain::models::{AppError, WebsocketConnectionState};
 use crate::logging::{LogEvent, LogWriter};
+use crate::services::vrchat_api::redact_location_tag;
 use crate::services::APP_USER_AGENT;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
@@ -13,6 +14,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::USER_AGENT;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tracing::{error, info, warn};
+
+const WS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// 位置・キュー通知の鮮度管理。成功判定は「現世代の接続で
 /// 起動要求の送出以後に受信した本人の `location` が対象と一致」のみ。
@@ -218,6 +221,18 @@ impl WebsocketService {
     }
 
     pub async fn connect(&self, auth_cookie: &str) -> Result<(), AppError> {
+        let url = format!(
+            "wss://pipeline.vrchat.cloud/?authToken={}",
+            urlencoding::encode(auth_cookie)
+        );
+        self.connect_with_url(&url, WS_CONNECT_TIMEOUT).await
+    }
+
+    async fn connect_with_url(
+        &self,
+        url: &str,
+        connect_timeout: std::time::Duration,
+    ) -> Result<(), AppError> {
         if self.is_connected().await {
             self.log(LogEvent::debug("websocket", "WebSocketは接続済みです。"))
                 .await;
@@ -231,15 +246,10 @@ impl WebsocketService {
             handle.abort();
         }
 
-        let url = format!(
-            "wss://pipeline.vrchat.cloud/?authToken={}",
-            urlencoding::encode(auth_cookie)
-        );
-
         self.log(LogEvent::info("websocket", "WebSocket接続を開始します。"))
             .await;
 
-        let mut request = url.as_str().into_client_request().map_err(|e| {
+        let mut request = url.into_client_request().map_err(|e| {
             AppError::Network(format!(
                 "WebSocket接続リクエストの作成に失敗しました: {}",
                 e
@@ -249,20 +259,21 @@ impl WebsocketService {
             .headers_mut()
             .insert(USER_AGENT, HeaderValue::from_static(APP_USER_AGENT));
 
-        let (ws_stream, _) = match connect_async(request).await {
-            Ok(result) => result,
-            // 接続URLに認証トークンを含むため、エラーの詳細は画面にもログにも出さない。
-            Err(_) => {
-                let message =
-                    "VRChatのリアルタイム通知（WebSocket）に接続できませんでした。".to_string();
-                *self.connection_state.write().await = WebsocketConnectionState::Error;
-                *self.connected.write().await = false;
-                self.tracker.write().await.next_generation();
-                *self.last_error.write().await = Some(message.clone());
-                self.log(LogEvent::error("websocket", &message)).await;
-                return Err(AppError::Network(message));
-            }
-        };
+        let (ws_stream, _) =
+            match tokio::time::timeout(connect_timeout, connect_async(request)).await {
+                Ok(Ok(result)) => result,
+                // 接続URLに認証トークンを含むため、エラーの詳細は画面にもログにも出さない。
+                Ok(Err(_)) | Err(_) => {
+                    let message =
+                        "VRChatのリアルタイム通知（WebSocket）に接続できませんでした。".to_string();
+                    *self.connection_state.write().await = WebsocketConnectionState::Error;
+                    *self.connected.write().await = false;
+                    self.tracker.write().await.next_generation();
+                    *self.last_error.write().await = Some(message.clone());
+                    self.log(LogEvent::error("websocket", &message)).await;
+                    return Err(AppError::Network(message));
+                }
+            };
 
         *self.connection_state.write().await = WebsocketConnectionState::Connected;
         *self.connected.write().await = true;
@@ -292,36 +303,7 @@ impl WebsocketService {
             while let Some(msg) = read.next().await {
                 match msg {
                     Ok(tokio_tungstenite::tungstenite::protocol::Message::Text(text)) => {
-                        let now = Utc::now();
-                        if let Some(location) = parse_user_location(&text) {
-                            tracker.write().await.push_location(location.clone(), now);
-                            info!("User location update: {}", location);
-                            write_log(
-                                LogEvent::debug(
-                                    "websocket",
-                                    &format!("現在位置を受信しました: {}", location),
-                                ),
-                                log_writer.clone(),
-                            )
-                            .await;
-                        }
-                        if let Some((kind, hint)) = parse_queue_event(&text) {
-                            tracker.write().await.push_queue(kind, hint.clone(), now);
-                            info!("Queue event: {:?} hint={:?}", kind, hint);
-                            write_log(
-                                LogEvent::info(
-                                    "websocket",
-                                    match kind {
-                                        QueueKind::Joined => "キューに参加しました。",
-                                        QueueKind::Ready => {
-                                            "キューの順番が来ました。入室確認を続けます。"
-                                        }
-                                    },
-                                ),
-                                log_writer.clone(),
-                            )
-                            .await;
-                        }
+                        handle_text_message(&text, Utc::now(), &tracker, &log_writer).await;
                     }
                     Ok(tokio_tungstenite::tungstenite::protocol::Message::Close(_)) => {
                         warn!("WebSocket closed");
@@ -438,6 +420,49 @@ struct UserLocationContent {
 enum WsContent<T> {
     Json(T),
     String(String),
+}
+
+async fn handle_text_message(
+    text: &str,
+    now: DateTime<Utc>,
+    tracker: &Arc<RwLock<LocationTracker>>,
+    log_writer: &Option<Arc<Mutex<LogWriter>>>,
+) {
+    let write_log = |event: LogEvent| {
+        let log_writer = log_writer.clone();
+        async move {
+            if let Some(log_writer) = log_writer {
+                if let Ok(mut writer) = log_writer.try_lock() {
+                    let _ = writer.log(event);
+                }
+            }
+        }
+    };
+
+    if let Some(location) = parse_user_location(text) {
+        // 完全一致判定のため LocationTracker には生値を渡し、ログ出力のみ秘匿化する。
+        tracker.write().await.push_location(location.clone(), now);
+        let redacted = redact_location_tag(&location);
+        info!("User location update: {}", redacted);
+        write_log(LogEvent::debug(
+            "websocket",
+            &format!("現在位置を受信しました: {}", redacted),
+        ))
+        .await;
+    }
+    if let Some((kind, hint)) = parse_queue_event(text) {
+        tracker.write().await.push_queue(kind, hint.clone(), now);
+        let redacted_hint = hint.as_deref().map(redact_location_tag);
+        info!("Queue event: {:?} hint={:?}", kind, redacted_hint);
+        write_log(LogEvent::info(
+            "websocket",
+            match kind {
+                QueueKind::Joined => "キューに参加しました。",
+                QueueKind::Ready => "キューの順番が来ました。入室確認を続けます。",
+            },
+        ))
+        .await;
+    }
 }
 
 fn parse_user_location(text: &str) -> Option<String> {
@@ -597,5 +622,86 @@ mod tests {
             tracker.queue_for_target_since("wrld_a:1~group(g)", now - Duration::seconds(5)),
             Some(QueueKind::Ready)
         );
+    }
+
+    #[tokio::test]
+    async fn user_location_logs_are_redacted_while_tracker_keeps_raw_match() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let log_path = dir.path().join("ws.jsonl");
+        let mut writer = LogWriter::new(log_path.clone());
+        writer.set_level(crate::logging::LogLevel::Debug);
+        let log_writer = Some(Arc::new(Mutex::new(writer)));
+        let tracker = Arc::new(RwLock::new(LocationTracker::new()));
+
+        let raw_location = "wrld_abc:12345~hidden(usr_01234567-89ab-cdef)~nonce(secret999)";
+        let text = serde_json::json!({
+            "type": "user-location",
+            "content": { "location": raw_location }
+        })
+        .to_string();
+        let now = Utc::now();
+
+        handle_text_message(&text, now, &tracker, &log_writer).await;
+
+        assert!(tracker
+            .read()
+            .await
+            .matches_target(raw_location, now - Duration::seconds(1)));
+
+        let logs = log_writer
+            .as_ref()
+            .unwrap()
+            .lock()
+            .await
+            .get_recent_logs(10);
+        assert_eq!(logs.len(), 1);
+        let file_content = std::fs::read_to_string(&log_path).expect("read log file");
+        for output in [&logs[0].message, &file_content] {
+            assert!(output.contains("wrld_abc:12345"), "got: {output}");
+            assert!(!output.contains("~hidden("), "got: {output}");
+            assert!(!output.contains("~nonce("), "got: {output}");
+            assert!(!output.contains("usr_"), "got: {output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_times_out_on_unresponsive_listener_and_releases_lock() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let acceptor = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept");
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+
+        let ws = Arc::new(WebsocketService::new());
+        let lifecycle = Arc::new(Mutex::new(()));
+        let ws_task = ws.clone();
+        let lock_task = lifecycle.clone();
+
+        let started = std::time::Instant::now();
+        let result = tokio::spawn(async move {
+            let _guard = lock_task.lock().await;
+            ws_task
+                .connect_with_url(
+                    &format!("ws://{}/", addr),
+                    std::time::Duration::from_millis(200),
+                )
+                .await
+        })
+        .await
+        .expect("join connect task");
+
+        assert!(matches!(result, Err(AppError::Network(_))));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(
+            ws.get_connection_state().await,
+            WebsocketConnectionState::Error
+        );
+        assert!(!ws.is_connected().await);
+        assert!(lifecycle.try_lock().is_ok());
+
+        acceptor.abort();
     }
 }

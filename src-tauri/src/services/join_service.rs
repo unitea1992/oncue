@@ -1,11 +1,76 @@
 use crate::domain::models::AppError;
 #[cfg(target_os = "windows")]
+use std::ffi::OsString;
+#[cfg(target_os = "windows")]
+use std::os::windows::ffi::OsStringExt;
+#[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
+use std::path::PathBuf;
+#[cfg(target_os = "windows")]
 use std::process::Command;
+#[cfg(target_os = "windows")]
+use windows::core::{w, PCWSTR};
+#[cfg(target_os = "windows")]
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE};
+#[cfg(target_os = "windows")]
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+#[cfg(target_os = "windows")]
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ,
+};
+#[cfg(target_os = "windows")]
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[cfg(target_os = "windows")]
+struct RegKeyGuard(HKEY);
+
+#[cfg(target_os = "windows")]
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        // SAFETY: RegOpenKeyExW で取得した有効な HKEY を閉じる。
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct HandleGuard(HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        // SAFETY: CreateToolhelp32Snapshot で取得した有効な HANDLE を閉じる。
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_system_rundll32() -> Result<PathBuf, AppError> {
+    let mut buf = vec![0u16; 260];
+    loop {
+        // SAFETY: GetSystemDirectoryW は buf 長上限内に System32 パスを書き込む。
+        let len = unsafe { GetSystemDirectoryW(Some(buf.as_mut_slice())) } as usize;
+        if len == 0 {
+            return Err(AppError::Operation(
+                "システムディレクトリの取得に失敗しました".to_string(),
+            ));
+        }
+        if len < buf.len() {
+            let dir = OsString::from_wide(&buf[..len]);
+            return Ok(PathBuf::from(dir).join("rundll32.exe"));
+        }
+        buf.resize(len + 1, 0);
+    }
+}
 
 pub struct JoinService;
 
@@ -45,9 +110,8 @@ impl JoinService {
 
         #[cfg(target_os = "windows")]
         {
-            // `cmd /C start` は余計なプロセス起動を招きやすいので、
-            // URLハンドラを直接呼び出す。
-            let result = Command::new("rundll32.exe")
+            let rundll32 = resolve_system_rundll32()?;
+            let result = Command::new(rundll32)
                 .args(["url.dll,FileProtocolHandler", &url])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
@@ -89,15 +153,29 @@ impl JoinService {
     pub fn check_protocol_handler() -> bool {
         #[cfg(target_os = "windows")]
         {
-            let output = Command::new("cmd")
-                .args(["/C", "reg", "query", "HKEY_CLASSES_ROOT\\vrchat", "/ve"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-
-            match output {
-                Ok(out) => out.status.success(),
-                Err(_) => false,
+            let mut hkey = HKEY::default();
+            // SAFETY: HKEY_CLASSES_ROOT\vrchat を読み取り専用で開き、RegKeyGuard で確実に閉じる。
+            let open_err = unsafe {
+                RegOpenKeyExW(HKEY_CLASSES_ROOT, w!("vrchat"), None, KEY_READ, &mut hkey)
+            };
+            if open_err != ERROR_SUCCESS {
+                return false;
             }
+            let _guard = RegKeyGuard(hkey);
+
+            let mut data_len: u32 = 0;
+            // SAFETY: 既定値（lpValueName=NULL）の存在のみ照会する。
+            let query_err = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    PCWSTR::null(),
+                    None,
+                    None,
+                    None,
+                    Some(std::ptr::from_mut(&mut data_len)),
+                )
+            };
+            query_err == ERROR_SUCCESS
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -109,20 +187,39 @@ impl JoinService {
     pub fn check_vrchat_process() -> bool {
         #[cfg(target_os = "windows")]
         {
-            // tasklistコマンドでVRChatプロセスを検索（Windows 11対応）
-            let output = Command::new("cmd")
-                .args(["/C", "tasklist", "/fi", "imagename eq VRChat.exe"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            // SAFETY: プロセス一覧スナップショットを作成し、HandleGuard で確実に閉じる。
+            let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+                return false;
+            };
+            let _guard = HandleGuard(snapshot);
 
-            match output {
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    // VRChat.exeが出力に含まれていれば検出成功
-                    stdout.contains("VRChat.exe")
-                }
-                Err(_) => false,
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+
+            // SAFETY: dwSize を初期化した PROCESSENTRY32W で先頭プロセスを取得する。
+            if unsafe { Process32FirstW(snapshot, &mut entry) }.is_err() {
+                return false;
             }
+
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if name.eq_ignore_ascii_case("VRChat.exe") {
+                    return true;
+                }
+                // SAFETY: 同一スナップショットから次プロセスを列挙する。
+                if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
+                    break;
+                }
+            }
+
+            false
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -161,6 +258,16 @@ mod tests {
             "vrchat://launch?ref=vrchat.com&id=wrld_abc:12345~group(grp_test)&attach=1"
         );
     }
-    // test_checked_dispatch_refuses_without_protocol は Windows専用製品に対する
-    // 保証価値が低いため削除。build_launch_url の外部契約を代表1本維持する。
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn system_rundll32_resolves_to_existing_absolute_path() {
+        let path = resolve_system_rundll32().expect("resolve rundll32");
+        assert!(path.is_absolute());
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("rundll32.exe")
+        );
+        assert!(path.exists());
+    }
 }

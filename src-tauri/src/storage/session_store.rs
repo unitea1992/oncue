@@ -1,4 +1,4 @@
-use super::portable_paths::PortablePaths;
+use super::portable_paths::{create_unique_temp_file, PortablePaths};
 use super::session_crypto::{CryptoError, SessionCrypto};
 use crate::domain::models::EventSchedule;
 use chrono::Datelike;
@@ -7,6 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -24,23 +25,23 @@ pub enum SessionError {
     InvalidInput(String),
 }
 
-/// Windows-safe atomic file write: temp in the same directory, fsync, rename.
-/// Rename replaces the destination on both Windows and Unix. The temp name
-/// carries the pid so two app instances never share it.
+/// Windows-safe atomic file write: random `create_new` temp in the same directory, fsync, rename.
 pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), SessionError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
             fs::create_dir_all(parent)?;
+            parent
         }
-    }
-    let tmp = path
-        .to_str()
-        .map(|s| format!("{}.tmp-{}.tmp", s, std::process::id()))
-        .map(std::path::PathBuf::from)
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
         .ok_or(SessionError::InvalidData)?;
+    let prefix = format!(".{}", file_name);
+    let (tmp, mut file) = create_unique_temp_file(parent, &prefix)?;
 
     let result = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp)?;
         file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
@@ -88,7 +89,7 @@ impl SessionStore {
     }
 
     pub fn save(&self, session: &SessionData) -> Result<(), SessionError> {
-        let json = serde_json::to_string(session)?;
+        let json = Zeroizing::new(serde_json::to_string(session)?);
         let encrypted = self
             .crypto
             .encrypt(json.as_bytes())
@@ -110,14 +111,15 @@ impl SessionStore {
             return Err(SessionError::InvalidData);
         }
 
-        let decrypted = self
-            .crypto
-            .decrypt(&encrypted)
-            .map_err(|_| SessionError::InvalidData)?;
+        let decrypted = Zeroizing::new(
+            self.crypto
+                .decrypt(&encrypted)
+                .map_err(|_| SessionError::InvalidData)?,
+        );
 
-        let json = String::from_utf8(decrypted).map_err(|_| SessionError::InvalidData)?;
+        let json = std::str::from_utf8(&decrypted).map_err(|_| SessionError::InvalidData)?;
 
-        let session: SessionData = serde_json::from_str(&json)?;
+        let session: SessionData = serde_json::from_str(json)?;
 
         Ok(session)
     }
@@ -851,5 +853,18 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), bad_theme);
     }
 
-    // legacy_config_keeps_file_unchanged は上記へ統合したため削除。
+    #[test]
+    fn atomic_write_replaces_existing_file_without_leaving_temp_files() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("config.json");
+        atomic_write_bytes(&target, b"first").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        atomic_write_bytes(&target, b"second").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["config.json".to_string()]);
+    }
 }

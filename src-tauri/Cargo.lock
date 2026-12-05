@@ -2637,6 +2637,7 @@ version = "0.2.0-rc.3"
 dependencies = [
  "chrono",
  "futures",
+ "getrandom 0.4.3",
  "reqwest",
  "serde",
  "serde_json",
@@ -2652,6 +2653,7 @@ dependencies = [
  "urlencoding",
  "vrchatapi",
  "windows",
+ "zeroize",
 ]
 
 [[package]]

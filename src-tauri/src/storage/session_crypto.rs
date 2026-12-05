@@ -6,6 +6,55 @@ use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
+#[cfg(target_os = "windows")]
+use zeroize::Zeroize;
+
+#[cfg(target_os = "windows")]
+struct DpapiBlobGuard {
+    blob: CRYPT_INTEGER_BLOB,
+    zeroize_on_drop: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl DpapiBlobGuard {
+    fn new(zeroize_on_drop: bool) -> Self {
+        Self {
+            blob: CRYPT_INTEGER_BLOB::default(),
+            zeroize_on_drop,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        if self.blob.pbData.is_null() || self.blob.cbData == 0 {
+            &[]
+        } else {
+            // SAFETY: DPAPIが割り当てた有効なcbDataバイト領域を参照する。
+            unsafe { std::slice::from_raw_parts(self.blob.pbData, self.blob.cbData as usize) }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DpapiBlobGuard {
+    fn drop(&mut self) {
+        if !self.blob.pbData.is_null() {
+            if self.zeroize_on_drop && self.blob.cbData > 0 {
+                // SAFETY: 解放前にDPAPIが割り当てた復号後平文バッファをゼロ消去する。
+                unsafe {
+                    let slice =
+                        std::slice::from_raw_parts_mut(self.blob.pbData, self.blob.cbData as usize);
+                    slice.zeroize();
+                }
+            }
+            // SAFETY: DPAPIが割り当てたメモリをLocalFreeで確実に解放する。
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.blob.pbData as _)));
+            }
+            self.blob.pbData = std::ptr::null_mut();
+            self.blob.cbData = 0;
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
@@ -50,18 +99,17 @@ impl SessionCrypto {
                 return Ok(Vec::new());
             }
 
+            let cb_data = u32::try_from(plaintext.len()).map_err(|_| CryptoError::InvalidFormat)?;
             let data_blob_in = CRYPT_INTEGER_BLOB {
-                cbData: plaintext.len() as u32,
+                cbData: cb_data,
                 pbData: plaintext.as_ptr() as *mut u8,
             };
 
-            let mut data_blob_out = CRYPT_INTEGER_BLOB::default();
+            let mut out_guard = DpapiBlobGuard::new(false);
 
-            // SAFETY: CryptProtectDataはWindows DPAPIの標準APIです。
-            // - data_blob_inは有効な入力データを指しています
-            // - data_blob_outはCryptProtectDataによって書き込まれます
-            // - pbDataはLocalFreeで解放する必要があります（Windows API契約）
-            // - CRYPTPROTECT_UI_FORBIDDENフラグによりUIプロンプトは表示されません
+            // SAFETY: CryptProtectDataはWindows DPAPIの標準API。
+            // 出力バッファはDpapiBlobGuardにより全経路でLocalFreeされる。
+            // 既存セッションとの復号互換性維持のためoptional entropyは使用しない。
             unsafe {
                 let result = CryptProtectData(
                     &data_blob_in,
@@ -70,27 +118,14 @@ impl SessionCrypto {
                     None,
                     None,
                     CRYPTPROTECT_UI_FORBIDDEN,
-                    &mut data_blob_out,
+                    &mut out_guard.blob,
                 );
-                if result.is_err() {
+                if result.is_err() || out_guard.blob.pbData.is_null() {
                     return Err(CryptoError::EncryptionFailed);
                 }
-
-                if data_blob_out.pbData.is_null() {
-                    return Err(CryptoError::EncryptionFailed);
-                }
-
-                // SAFETY: data_blob_out.pbDataはCryptProtectDataによって割り当てられ、
-                // cbDataバイトの有効なデータを指しています
-                let encrypted =
-                    std::slice::from_raw_parts(data_blob_out.pbData, data_blob_out.cbData as usize)
-                        .to_vec();
-
-                // SAFETY: LocalFreeはCryptProtectDataによって割り当てられたメモリを解放します
-                let _ = LocalFree(Some(HLOCAL(data_blob_out.pbData as _)));
-
-                Ok(encrypted)
             }
+
+            Ok(out_guard.as_slice().to_vec())
         }
     }
 
@@ -108,17 +143,18 @@ impl SessionCrypto {
                 return Ok(Vec::new());
             }
 
+            let cb_data =
+                u32::try_from(ciphertext.len()).map_err(|_| CryptoError::InvalidFormat)?;
             let data_blob_in = CRYPT_INTEGER_BLOB {
-                cbData: ciphertext.len() as u32,
+                cbData: cb_data,
                 pbData: ciphertext.as_ptr() as *mut u8,
             };
 
-            let mut data_blob_out = CRYPT_INTEGER_BLOB::default();
+            let mut out_guard = DpapiBlobGuard::new(true);
 
-            // SAFETY: CryptUnprotectDataはWindows DPAPIの標準APIです。
-            // - data_blob_inは有効な暗号化データを指しています
-            // - data_blob_outはCryptUnprotectDataによって書き込まれます
-            // - pbDataはLocalFreeで解放する必要があります（Windows API契約）
+            // SAFETY: CryptUnprotectDataはWindows DPAPIの標準API。
+            // 出力平文バッファはDpapiBlobGuardによりzeroize後にLocalFreeされる。
+            // 既存セッションとの互換性維持のためoptional entropyは使用しない。
             unsafe {
                 let result = CryptUnprotectData(
                     &data_blob_in,
@@ -126,28 +162,15 @@ impl SessionCrypto {
                     None,
                     None,
                     None,
-                    0,
-                    &mut data_blob_out,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_guard.blob,
                 );
-                if result.is_err() {
+                if result.is_err() || out_guard.blob.pbData.is_null() {
                     return Err(CryptoError::DecryptionFailed);
                 }
-
-                if data_blob_out.pbData.is_null() {
-                    return Err(CryptoError::DecryptionFailed);
-                }
-
-                // SAFETY: data_blob_out.pbDataはCryptUnprotectDataによって割り当てられ、
-                // cbDataバイトの有効なデータを指しています
-                let decrypted =
-                    std::slice::from_raw_parts(data_blob_out.pbData, data_blob_out.cbData as usize)
-                        .to_vec();
-
-                // SAFETY: LocalFreeはCryptUnprotectDataによって割り当てられたメモリを解放します
-                let _ = LocalFree(Some(HLOCAL(data_blob_out.pbData as _)));
-
-                Ok(decrypted)
             }
+
+            Ok(out_guard.as_slice().to_vec())
         }
     }
 }

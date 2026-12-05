@@ -147,6 +147,15 @@ pub struct HttpClient {
 
 impl HttpClient {
     pub fn new() -> Result<Self, HttpError> {
+        Self::with_base_url_inner("https://api.vrchat.cloud/api/1".to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_base_url(base_url: String) -> Result<Self, HttpError> {
+        Self::with_base_url_inner(base_url)
+    }
+
+    fn with_base_url_inner(base_url: String) -> Result<Self, HttpError> {
         let cookie_jar = Arc::new(Jar::default());
 
         let client = ClientBuilder::new()
@@ -157,7 +166,7 @@ impl HttpClient {
 
         Ok(Self {
             client,
-            base_url: "https://api.vrchat.cloud/api/1".to_string(),
+            base_url,
             cookie_jar,
         })
     }

@@ -12,6 +12,7 @@ export const mockResponses: Record<string, unknown> = {
   get_presets: [],
   check_session: null,
   login: { success: false },
+  cancel_two_factor: null,
   check_preflight: {
     portableWritable: true,
     protocolHandlerAvailable: false,

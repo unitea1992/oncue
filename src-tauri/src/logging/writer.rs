@@ -43,6 +43,18 @@ impl LogWriter {
         self.min_level = level;
     }
 
+    pub fn set_debug_mode(&mut self, debug_mode: bool) {
+        self.set_level(if debug_mode {
+            LogLevel::Debug
+        } else {
+            LogLevel::Info
+        });
+    }
+
+    pub fn level(&self) -> LogLevel {
+        self.min_level
+    }
+
     pub fn log(&mut self, event: LogEvent) -> std::io::Result<()> {
         if event.level < self.min_level {
             return Ok(());

@@ -29,6 +29,8 @@ futures = "0.3"
 tracing = "0.1"
 urlencoding = "2.1.3"
 unicode-normalization = "0.1"
+getrandom = "0.4"
+zeroize = "1"
 
 # VRChat API SDK
 vrchatapi = "1.20"
@@ -39,7 +41,7 @@ tempfile = "3.10"
 
 [target.'cfg(windows)'.dependencies]
 # windows 0.58以降は非Windowsでのビルドができないため、Windowsターゲットに限定する
-windows = { version = "0.62", features = ["Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_Foundation"] }
+windows = { version = "0.62", features = ["Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_Foundation"] }
 
 # ==============================================================================
 # ビルドプロファイル設定

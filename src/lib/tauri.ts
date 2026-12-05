@@ -88,6 +88,13 @@ export interface LoginResponse {
   user?: CurrentUser;
 }
 
+export interface TwoFactorVerifyResponse {
+  success: boolean;
+  user?: CurrentUser;
+  sessionReset?: boolean;
+  error?: string;
+}
+
 export interface MonitorConfig {
   presetId: string;
   groupId: string;
@@ -314,11 +321,12 @@ export const api = {
     login: (username: string, password: string, rememberSession: boolean) =>
       invoke<LoginResponse>('login', { username, password, rememberSession }),
     verifyTwoFactor: (code: string, method: TwoFactorMethod, rememberSession: boolean) =>
-      invoke<{ success: boolean; user?: CurrentUser }>('verify_two_factor', {
+      invoke<TwoFactorVerifyResponse>('verify_two_factor', {
         code,
         method,
         rememberSession,
       }),
+    cancelTwoFactor: () => invoke<void>('cancel_two_factor'),
     logout: () => invoke<void>('logout'),
   },
 

@@ -1,5 +1,40 @@
-use std::path::PathBuf;
+use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+const TEMP_FILE_MAX_ATTEMPTS: usize = 8;
+
+fn random_hex_suffix() -> std::io::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    Ok(out)
+}
+
+/// ランダム名と `create_new(true)` で既存ファイル・リンクへ衝突しない一時ファイルを作成する。
+pub(crate) fn create_unique_temp_file(
+    dir: &Path,
+    prefix: &str,
+) -> std::io::Result<(PathBuf, File)> {
+    for _ in 0..TEMP_FILE_MAX_ATTEMPTS {
+        let suffix = random_hex_suffix()?;
+        let path = dir.join(format!("{}.{}.tmp", prefix, suffix));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Failed to allocate unique temporary file",
+    ))
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -69,19 +104,23 @@ impl PortablePaths {
 
     pub fn verify_writable(&self) -> Result<(), StorageError> {
         // dataディレクトリの書き込み可能性をテスト（実際にデータを保存する場所）
-        let data_dir = self.data_dir(); // これでディレクトリが作成される
-        let test_file = data_dir.join(".write_test");
-
-        match std::fs::write(&test_file, b"test") {
-            Ok(_) => {
-                let _ = std::fs::remove_file(&test_file);
+        let data_dir = self.data_dir();
+        let write_result = (|| -> std::io::Result<()> {
+            let (test_file, mut file) = create_unique_temp_file(&data_dir, ".write_test")?;
+            let result = (|| -> std::io::Result<()> {
+                file.write_all(b"test")?;
+                file.flush()?;
                 Ok(())
-            }
-            Err(e) => Err(StorageError::NotWritable {
-                path: data_dir.clone(),
-                reason: e.to_string(),
-            }),
-        }
+            })();
+            drop(file);
+            let _ = std::fs::remove_file(&test_file);
+            result
+        })();
+
+        write_result.map_err(|e| StorageError::NotWritable {
+            path: data_dir,
+            reason: e.to_string(),
+        })
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -191,7 +230,25 @@ mod tests {
         assert!(paths.verify_writable().is_ok());
     }
 
-    // test_file_paths は実装の join() 再記述のため削除。
-    // test_log_file_format は内部ファイル名書式の自己確認のため削除。
-    // test_verify_writable_success は上記へ統合。
+    #[test]
+    fn verify_writable_uses_random_temp_file_without_touching_fixed_name() {
+        let (paths, _temp) = create_test_paths();
+        let sentinel = paths.data_dir().join(".write_test");
+        std::fs::write(&sentinel, b"keep").unwrap();
+
+        assert!(paths.verify_writable().is_ok());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn unique_temp_files_have_distinct_names() {
+        let dir = TempDir::new().unwrap();
+        let (p1, f1) = create_unique_temp_file(dir.path(), ".probe").unwrap();
+        let (p2, f2) = create_unique_temp_file(dir.path(), ".probe").unwrap();
+        drop(f1);
+        drop(f2);
+        assert_ne!(p1, p2);
+        assert!(p1.exists());
+        assert!(p2.exists());
+    }
 }

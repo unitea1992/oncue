@@ -36,6 +36,15 @@ pub struct AppState {
 impl AppState {
     pub fn new() -> Result<Self, StorageError> {
         let storage_paths = PortablePaths::new()?;
+        Self::from_paths(storage_paths)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_base_dir(base_dir: &std::path::Path) -> Result<Self, StorageError> {
+        Self::from_paths(PortablePaths::with_base_dir(base_dir))
+    }
+
+    fn from_paths(storage_paths: PortablePaths) -> Result<Self, StorageError> {
         let storage_writable = storage_paths.verify_writable().is_ok();
 
         let session_store = Arc::new(SessionStore::new(storage_paths.clone()));
@@ -110,6 +119,7 @@ pub fn run() {
             commands::auth::check_session,
             commands::auth::login,
             commands::auth::verify_two_factor,
+            commands::auth::cancel_two_factor,
             commands::auth::logout,
             commands::presets::get_presets,
             commands::presets::save_preset,

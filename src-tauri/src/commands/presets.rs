@@ -7,13 +7,15 @@ use serde::Serialize;
 use tauri::State;
 
 /// メモリ認証を正本とする。保存Cookieの復元も/auth検証もここでは行わず、
-/// Cookie伝搬だけ行う。未ログインはエラーを返し、UIに再ログインを促す。
-async fn prepare_authenticated_api(state: &AppState) -> Result<(), AppError> {
-    if state.sdk_auth_client.current_auth_cookie().is_none() {
-        return Err(AppError::Auth("ログインが必要です".to_string()));
-    }
-
-    super::auth::propagate_auth_cookie(state).await
+/// auth_op→cached_user順で確立済みセッションを確認してCookie伝搬する。
+/// 未ログインや2FA未完了時はエラーを返し、UIに再ログインを促す。
+pub(crate) async fn prepare_authenticated_api(state: &AppState) -> Result<(), AppError> {
+    super::auth::propagate_auth_cookie(state)
+        .await
+        .map_err(|err| match err {
+            AppError::Auth(_) => AppError::Auth("ログインが必要です".to_string()),
+            other => other,
+        })
 }
 
 fn storage_error(e: SessionError) -> AppError {
@@ -97,21 +99,21 @@ pub struct AppConfigPatch {
     pub theme: Option<String>,
 }
 
-#[tauri::command]
-pub async fn save_config(
-    state: State<'_, AppState>,
+pub(crate) async fn save_config_inner(
+    state: &AppState,
     patch: AppConfigPatch,
 ) -> Result<(), AppError> {
     if patch.selected_preset_id.is_none() && patch.debug_mode.is_none() && patch.theme.is_none() {
         return Ok(());
     }
+    let debug_mode = patch.debug_mode;
     state
         .config_store
         .update_config(|current| {
             if let Some(selected) = patch.selected_preset_id.clone() {
                 current.selected_preset_id = selected;
             }
-            if let Some(debug) = patch.debug_mode {
+            if let Some(debug) = debug_mode {
                 current.debug_mode = debug;
             }
             if let Some(theme) = patch.theme.clone() {
@@ -119,7 +121,21 @@ pub async fn save_config(
             }
             Ok(())
         })
-        .map_err(storage_error)
+        .map_err(storage_error)?;
+
+    if let Some(debug) = debug_mode {
+        state.log_writer.lock().await.set_debug_mode(debug);
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_config(
+    state: State<'_, AppState>,
+    patch: AppConfigPatch,
+) -> Result<(), AppError> {
+    save_config_inner(&state, patch).await
 }
 
 #[tauri::command]
@@ -151,4 +167,63 @@ pub async fn get_group_calendar_events(
             description: event.description,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logging::{LogEvent, LogLevel};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn save_config_syncs_log_writer_level() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = AppState::new_with_base_dir(dir.path()).expect("state");
+
+        assert_eq!(state.log_writer.lock().await.level(), LogLevel::Info);
+
+        save_config_inner(
+            &state,
+            AppConfigPatch {
+                selected_preset_id: None,
+                debug_mode: Some(true),
+                theme: None,
+            },
+        )
+        .await
+        .expect("enable debug_mode");
+        assert_eq!(state.log_writer.lock().await.level(), LogLevel::Debug);
+
+        save_config_inner(
+            &state,
+            AppConfigPatch {
+                selected_preset_id: None,
+                debug_mode: Some(false),
+                theme: None,
+            },
+        )
+        .await
+        .expect("disable debug_mode");
+        {
+            let mut writer = state.log_writer.lock().await;
+            assert_eq!(writer.level(), LogLevel::Info);
+            writer
+                .log(LogEvent::debug("test", "should be dropped"))
+                .unwrap();
+            assert!(writer.get_recent_logs(10).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_authenticated_api_rejects_cookie_without_cached_user() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = AppState::new_with_base_dir(dir.path()).expect("state");
+        state
+            .sdk_auth_client
+            .set_test_auth_cookie_without_user("pending_2fa_cookie")
+            .await;
+
+        let result = prepare_authenticated_api(&state).await;
+        assert!(matches!(result, Err(AppError::Auth(_))));
+    }
 }

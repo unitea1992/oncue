@@ -62,6 +62,7 @@ export function LoginPage() {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     clearError();
+    setCode('');
     // 失敗時もusername/passwordは消さない（入力保持）
     await login(username, password, rememberSession);
   };
@@ -84,7 +85,7 @@ export function LoginPage() {
                 このアカウントの二要素認証の方式には、まだ対応していません。
                 {'\n'}認証アプリかメールの方式を有効にしてから、もう一度ログインしてください。
               </p>
-              <button type="button" onClick={cancelTwoFactor}>
+              <button type="button" onClick={cancelTwoFactor} disabled={loading}>
                 ログイン画面に戻る
               </button>
             </>

@@ -5,7 +5,7 @@ use crate::domain::models::{
 use crate::logging::{LogEvent, LogLevel, LogWriter};
 use crate::services::join_service::JoinService;
 use crate::services::vrchat_api::{
-    candidates_from_detailed, redact_location_tag, VrchatApiService,
+    candidates_from_detailed, is_abortable_name_lookup_error, redact_location_tag, VrchatApiService,
 };
 use crate::services::websocket_service::QueueKind;
 use crate::services::{
@@ -790,8 +790,6 @@ impl MonitorService {
         };
         let poll_received = Utc::now();
 
-        ctx.transient_errors = 0;
-        ctx.rate_limit_hits = 0;
         if ctx.debug_mode && !ctx.logged_instance_keys && !response.instance_keys.is_empty() {
             self.log_debug(&format!(
                 "会場一覧のフィールド: {}",
@@ -801,7 +799,11 @@ impl MonitorService {
             ctx.logged_instance_keys = true;
         }
         let mut candidates = candidates_from_detailed(&response.instances);
-        self.fill_missing_names(ctx, &mut candidates).await;
+        if let Err(e) = self.fill_missing_names(ctx, &mut candidates).await {
+            return self.handle_poll_error(ctx, e).await;
+        }
+        ctx.transient_errors = 0;
+        ctx.rate_limit_hits = 0;
         ctx.last_poll_had_candidates = !candidates.is_empty();
         ctx.last_poll_all_full =
             !candidates.is_empty() && candidates.iter().all(|c| c.is_full_now());
@@ -888,8 +890,13 @@ impl MonitorService {
         }
     }
 
-    /// 一覧で名前が空の会場は、詳細を1回だけ取得して名前を補う。失敗しても監視は続ける。
-    async fn fill_missing_names(&self, ctx: &mut RunContext, candidates: &mut [Candidate]) {
+    /// 一覧で名前が空の会場は、詳細を1回だけ取得して名前を補う。
+    /// RateLimit/Auth/Forbiddenは即中断して上位へ伝播し、その他の失敗のみ監視を継続する。
+    async fn fill_missing_names(
+        &self,
+        ctx: &mut RunContext,
+        candidates: &mut [Candidate],
+    ) -> Result<(), AppError> {
         for candidate in candidates.iter_mut() {
             if candidate.display_name.is_some() {
                 continue;
@@ -914,6 +921,7 @@ impl MonitorService {
                         .await;
                         probe.display_name.filter(|name| !name.trim().is_empty())
                     }
+                    Err(e) if is_abortable_name_lookup_error(&e) => return Err(e),
                     Err(e) => {
                         self.log_debug(&format!("会場の詳細を取得できませんでした: {}", e))
                             .await;
@@ -937,6 +945,7 @@ impl MonitorService {
                 .and_then(|lookup| lookup.name.clone())
                 .or_else(|| candidate.world_name.clone());
         }
+        Ok(())
     }
 
     /// 対象決定後の共通処理。送信済みlocationの再送はしない。
@@ -1520,5 +1529,176 @@ mod tests {
         assert!(service.select_pinned_location(3, "loc-a").await.is_err());
         assert!(service.select_pinned_location(6, "loc-a").await.is_err());
         assert!(service.pinned_for(5).await.is_none());
+    }
+
+    fn create_test_service_with_base_url(base_url: String) -> MonitorService {
+        let http_client = Arc::new(Mutex::new(
+            HttpClient::with_base_url(base_url).expect("http client"),
+        ));
+        let vrchat_api = Arc::new(VrchatApiService::new(http_client));
+        let join_service = Arc::new(JoinService::new());
+        let websocket_service = Arc::new(WebsocketService::new());
+        MonitorService::new(
+            vrchat_api,
+            join_service,
+            log_writer_for_test(),
+            websocket_service,
+        )
+    }
+
+    fn test_run_context(generation: u64) -> RunContext {
+        let now = Utc::now();
+        RunContext {
+            generation,
+            config: MonitorConfig {
+                preset_id: "p1".to_string(),
+                group_id: "grp_test".to_string(),
+                event_start: now + Duration::minutes(5),
+                monitor_start: now - Duration::minutes(1),
+                monitor_end: now + Duration::minutes(10),
+                preferred_instance_name: None,
+            },
+            user_id: "usr_test".to_string(),
+            debug_mode: false,
+            target_calendar_entry_id: None,
+            attempted: HashSet::new(),
+            transient_errors: 0,
+            rate_limit_hits: 0,
+            last_poll_all_full: false,
+            last_poll_unverifiable: false,
+            last_poll_had_candidates: false,
+            extensions_used: 0,
+            notified_selection: false,
+            last_wait_note: None,
+            looked_up_names: HashMap::new(),
+            logged_instance_keys: false,
+        }
+    }
+
+    async fn spawn_poll_mock_server(
+        detail_status_line: &'static str,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let detail_hits = Arc::new(AtomicUsize::new(0));
+        let server_detail_hits = detail_hits.clone();
+
+        let list_body = serde_json::json!({
+            "instances": [
+                {
+                    "id": "inst_1",
+                    "instanceId": "1~group(grp_test)",
+                    "location": "wrld_a:1~group(grp_test)",
+                    "worldId": "wrld_a",
+                    "displayName": "",
+                    "full": false,
+                    "hasCapacityForYou": true,
+                    "userCount": 1
+                },
+                {
+                    "id": "inst_2",
+                    "instanceId": "2~group(grp_test)",
+                    "location": "wrld_b:2~group(grp_test)",
+                    "worldId": "wrld_b",
+                    "displayName": "",
+                    "full": false,
+                    "hasCapacityForYou": true,
+                    "userCount": 1
+                }
+            ]
+        })
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let first_line = req.lines().next().unwrap_or("");
+                let response = if first_line.contains("/instances/groups/") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        list_body.len(),
+                        list_body
+                    )
+                } else {
+                    server_detail_hits.fetch_add(1, Ordering::SeqCst);
+                    format!(
+                        "{detail_status_line}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    )
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        (format!("http://{}", addr), detail_hits, server)
+    }
+
+    #[tokio::test]
+    async fn fill_missing_names_429_aborts_and_trips_rate_limit_circuit_breaker() {
+        use std::sync::atomic::Ordering;
+
+        let (base_url, detail_hits, server) =
+            spawn_poll_mock_server("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0").await;
+        let service = create_test_service_with_base_url(base_url);
+        let mut ctx = test_run_context(0);
+
+        for expected_hit in 1..MAX_CONSECUTIVE_RATE_LIMITS {
+            let action = service.poll_and_process(&mut ctx).await;
+            assert!(matches!(action, PollAction::Waiting));
+            assert_eq!(ctx.rate_limit_hits, expected_hit);
+            assert_eq!(detail_hits.load(Ordering::SeqCst), expected_hit as usize);
+        }
+
+        let final_action = service.poll_and_process(&mut ctx).await;
+        assert!(matches!(
+            final_action,
+            PollAction::Finished(StopReason::RateLimit)
+        ));
+        assert_eq!(ctx.rate_limit_hits, MAX_CONSECUTIVE_RATE_LIMITS);
+        assert_eq!(
+            detail_hits.load(Ordering::SeqCst),
+            MAX_CONSECUTIVE_RATE_LIMITS as usize
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fill_missing_names_401_aborts_and_stops_with_auth_invalid() {
+        use std::sync::atomic::Ordering;
+
+        let (base_url, detail_hits, server) =
+            spawn_poll_mock_server("HTTP/1.1 401 Unauthorized").await;
+        let service = create_test_service_with_base_url(base_url);
+        let mut ctx = test_run_context(0);
+
+        let action = service.poll_and_process(&mut ctx).await;
+        assert!(matches!(
+            action,
+            PollAction::Finished(StopReason::AuthInvalid)
+        ));
+        assert_eq!(detail_hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

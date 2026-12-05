@@ -159,11 +159,7 @@ pub async fn start_monitoring(
 
     {
         let mut log_writer = state.log_writer.lock().await;
-        log_writer.set_level(if app_config.debug_mode {
-            crate::logging::LogLevel::Debug
-        } else {
-            crate::logging::LogLevel::Info
-        });
+        log_writer.set_debug_mode(app_config.debug_mode);
     }
 
     state
@@ -290,7 +286,7 @@ pub async fn test_instance_check(
     state
         .vrchat_api
         .fill_missing_names_once(&mut candidates)
-        .await;
+        .await?;
     let selection = select_action_candidate(&preset, &candidates);
     let target = selection.clone().target();
     let window = resolve_monitor_window(&preset.schedule, Utc::now()).ok_or_else(|| {
@@ -348,7 +344,7 @@ pub async fn run_preset_api_action(
     state
         .vrchat_api
         .fill_missing_names_once(&mut candidates)
-        .await;
+        .await?;
     // 監視と共通の選択規則。曖昧な対象は手動でも起動しない。
     let candidate = match select_action_candidate(&preset, &candidates) {
         CandidateSelection::Target(candidate) => candidate,
