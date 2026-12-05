@@ -357,6 +357,11 @@ impl SdkAuthClient {
         info!("2FA検証を開始: method={}", normalized);
 
         let _op = self.auth_op.lock().await;
+        if self.current_auth_cookie().is_none() {
+            return Err(AppError::Auth(
+                "二要素認証の待機状態が失われました。もう一度ログインしてください。".to_string(),
+            ));
+        }
         // 通信はロックの外。設定の複写だけ保持する
         let snapshot = self.config.lock().await.clone();
         let code = code.trim().to_string();
@@ -387,7 +392,11 @@ impl SdkAuthClient {
             Err(e) => {
                 self.clear_auth_cookie();
                 *self.cached_user.lock().await = None;
-                return Err(self.convert_sdk_error(e));
+                let detail = self.convert_sdk_error(e);
+                return Err(AppError::Auth(format!(
+                    "二要素認証の確認後にユーザー情報を取得できませんでした。もう一度ログインしてください。（{}）",
+                    detail
+                )));
             }
         };
 
@@ -575,6 +584,11 @@ impl SdkAuthClient {
         let _op = self.auth_op.lock().await;
         self.set_auth_cookie(cookie_value);
         *self.cached_user.lock().await = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_test_base_path(&self, base_path: String) {
+        self.config.lock().await.base_path = base_path;
     }
 
     /// HTTP jarのクリアを認証更新と直列化する(logout後の旧値復活を防ぐ)。

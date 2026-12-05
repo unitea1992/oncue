@@ -62,6 +62,7 @@ export function LoginPage() {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     clearError();
+    setCode('');
     // 失敗時もusername/passwordは消さない（入力保持）
     await login(username, password, rememberSession);
   };

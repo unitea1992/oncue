@@ -26,6 +26,7 @@ interface AuthContextType {
 }
 
 const TWO_FACTOR_FAILED = '確認コードが違うか、有効期限が切れています。\n新しいコードを入力してください。';
+const TWO_FACTOR_SESSION_RESET = '認証状態をリセットしました。\nお手数ですが、もう一度ログインしてください。';
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
@@ -95,7 +96,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setPendingUsername('');
           return true;
         }
-        setError(TWO_FACTOR_FAILED);
+        if (result.sessionReset) {
+          setRequiresTwoFactor(null);
+          setPendingUsername('');
+          setError(result.error || TWO_FACTOR_SESSION_RESET);
+          return false;
+        }
+        setError(result.error || TWO_FACTOR_FAILED);
         return false;
       } catch (err) {
         setError(formatInvokeError(err, TWO_FACTOR_FAILED));

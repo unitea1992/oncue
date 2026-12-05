@@ -52,4 +52,51 @@ describe('auth (Layer A)', () => {
     await cancelMock?.update();
     expect(cancelMock?.mock.calls.length).toBe(1);
   });
+
+  it('2FAコード誤り時は2FA画面に留まり再入力できる', async () => {
+    await browser.url('/');
+    await mockCommands({
+      login: { success: true, requiresTwoFactor: ['totp'], username: 'e2e' },
+      verify_two_factor: { success: true, user: E2E_USER },
+    });
+    const verifyMock = getMockCommand('verify_two_factor');
+    await verifyMock?.mockRejectedValueOnce(
+      '認証コードが正しくないか、有効期限が切れています。\n新しいコードを入力してください。',
+    );
+    await verifyMock?.mockResolvedValueOnce({ success: true, user: E2E_USER });
+
+    await fillLogin();
+    await expect($('h1')).toHaveText('二要素認証');
+    await setReactInput('two-factor-code', '000000');
+    await $('button[type="submit"]').click();
+
+    await expect($('h1')).toHaveText('二要素認証');
+    const errorText = await $('#login-error').getText();
+    expect(errorText).toContain('認証コードが正しくないか');
+
+    await setReactInput('two-factor-code', '123456');
+    await $('button[type="submit"]').click();
+    await expect($('[data-testid="cue-title"]')).toHaveText('監視するイベントがありません');
+  });
+
+  it('2FA確認後のセッション破棄時はログイン画面へ戻り再ログインを案内する', async () => {
+    await browser.url('/');
+    await mockCommands({
+      login: { success: true, requiresTwoFactor: ['totp'], username: 'e2e' },
+      verify_two_factor: {
+        success: false,
+        sessionReset: true,
+        error: '二要素認証の確認後にユーザー情報を取得できませんでした。もう一度ログインしてください。',
+      },
+    });
+    await fillLogin();
+    await expect($('h1')).toHaveText('二要素認証');
+    await setReactInput('two-factor-code', '123456');
+    await $('button[type="submit"]').click();
+
+    await expect($('#login-username')).toBeDisplayed();
+    await expect($('#login-username')).toHaveValue('e2e');
+    const errorText = await $('#login-error').getText();
+    expect(errorText).toContain('もう一度ログインしてください');
+  });
 });
