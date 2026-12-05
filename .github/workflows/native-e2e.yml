@@ -81,6 +81,7 @@ jobs:
           $runId = $env:DISPATCH_RUN_ID
           if (-not $runId) { throw 'ARTIFACT_RUN_ID_MISSING: manual runs need artifact_run_id' }
         }
+        if (-not ($runId -match '^\d+$')) { throw "ARTIFACT_RUN_ID_INVALID: expected numeric run id, got '$runId'" }
         # どちらの経路も Runs API で実行元を照会し、ワークフロー名ではなくファイルパス・
         # 起動イベント・実行元リポジトリで、このリポジトリの正規ビルドであることを確かめる。
         $headers = @{
@@ -88,6 +89,7 @@ jobs:
           Accept = 'application/vnd.github+json'
         }
         $run = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:REPO)/actions/runs/$runId" -Headers $headers
+        if ([string]$run.id -ne $runId) { throw "PROVENANCE_RUN_ID_MISMATCH: api=$($run.id) expected=$runId" }
         if ($run.path -ne '.github/workflows/build-portable.yml') { throw "PROVENANCE_WORKFLOW_MISMATCH: got '$($run.path)'" }
         if ($run.event -notin @('push', 'workflow_dispatch')) { throw "PROVENANCE_EVENT_REJECTED: got '$($run.event)'" }
         if ($run.head_repository.full_name -ne $env:REPO) { throw "PROVENANCE_REPOSITORY_MISMATCH: got '$($run.head_repository.full_name)'" }
@@ -96,10 +98,11 @@ jobs:
         $branch = $run.head_branch
         if (-not $sha) { throw 'PROVENANCE_MISSING: runs API head_sha is empty' }
         if ($env:EVENT_NAME -eq 'workflow_run' -and $sha -ne $env:WORKFLOW_RUN_SHA) { throw "PROVENANCE_SHA_MISMATCH: api=$sha event=$($env:WORKFLOW_RUN_SHA)" }
-        "build_run_id=$runId" >> $env:GITHUB_OUTPUT
+        $verifiedRunId = [string]$run.id
+        "build_run_id=$verifiedRunId" >> $env:GITHUB_OUTPUT
         "build_head_sha=$sha" >> $env:GITHUB_OUTPUT
         "build_branch=$branch" >> $env:GITHUB_OUTPUT
-        "# Provenance`n`n- SOURCE_RUN_ID: $runId`n- SOURCE_SHA: $sha`n- SOURCE_BRANCH: $branch`n" >> $env:GITHUB_STEP_SUMMARY
+        "# Provenance`n`n- SOURCE_RUN_ID: $verifiedRunId`n- SOURCE_SHA: $sha`n- SOURCE_BRANCH: $branch`n" >> $env:GITHUB_STEP_SUMMARY
       shell: pwsh
 
     - name: Checkout exact build SHA
