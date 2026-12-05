@@ -426,7 +426,10 @@ mod tests {
 
         state
             .config_store
-            .update_config(|config| config.debug_mode = true)
+            .update_config(|config| {
+                config.debug_mode = true;
+                Ok(())
+            })
             .expect("enable debug mode");
 
         // debug_mode=true なら権限チェックを通過し、後段のプリセット検索へ進む。
