@@ -382,18 +382,27 @@ impl SdkAuthClient {
         info!("2FA検証成功");
 
         // SDK準拠: 再度get_current_userを呼んでユーザー情報を取得
-        let user_result = authentication_api::get_current_user(&snapshot)
-            .await
-            .map_err(|e| self.convert_sdk_error(e))?;
+        let user_result = match authentication_api::get_current_user(&snapshot).await {
+            Ok(result) => result,
+            Err(e) => {
+                self.clear_auth_cookie();
+                *self.cached_user.lock().await = None;
+                return Err(self.convert_sdk_error(e));
+            }
+        };
 
         match user_result {
             vrchatapi::models::CurrentUserLoginResponse::CurrentUser(user) => {
                 info!("2FAフロー完了: {}", user.display_name);
                 self.finish_authenticated_user(user, remember_session).await
             }
-            vrchatapi::models::CurrentUserLoginResponse::RequiresTwoFactorAuth(_) => Err(
-                AppError::Auth("予期しない認証状態です。再度ログインしてください。".to_string()),
-            ),
+            vrchatapi::models::CurrentUserLoginResponse::RequiresTwoFactorAuth(_) => {
+                self.clear_auth_cookie();
+                *self.cached_user.lock().await = None;
+                Err(AppError::Auth(
+                    "予期しない認証状態です。再度ログインしてください。".to_string(),
+                ))
+            }
         }
     }
 
@@ -484,9 +493,10 @@ impl SdkAuthClient {
     }
 
     /// メモリCookieで/auth/userを1回解決する。Jar副作用のためauth_opで統一する。
+    /// 2FA未完了の保留Cookieを確立済みセッションと誤認しないよう、auth_op→cached_user順で検証する。
     pub async fn get_current_user_from_memory(&self) -> Result<Option<CurrentUser>, AppError> {
         let _op = self.auth_op.lock().await;
-        if self.current_auth_cookie().is_none() {
+        if self.cached_user.lock().await.is_none() || self.current_auth_cookie().is_none() {
             return Ok(None);
         }
 
@@ -526,14 +536,29 @@ impl SdkAuthClient {
         Ok(())
     }
 
-    /// HTTP jarをSDK jarの現状へ同期する。取得順はauth_op→HTTPで固定。
-    /// SDK側にCookieがなければHTTP側もクリアし、旧値の再投入を防ぐ。
+    /// 2FA待機中の未確定Cookieだけを破棄する。確立済みセッションは触らない。
+    pub async fn cancel_two_factor(&self, http_client: &Arc<tokio::sync::Mutex<HttpClient>>) {
+        let _op = self.auth_op.lock().await;
+        if self.cached_user.lock().await.is_some() {
+            return;
+        }
+        self.clear_auth_cookie();
+        http_client.lock().await.clear_auth();
+    }
+
+    /// HTTP jarをSDK jarの現状へ同期する。取得順はauth_op→cached_user→HTTPで固定。
+    /// cached_userまたはCookieが欠けていればHTTP側もクリアし、未確立・旧値の再投入を防ぐ。
     pub async fn propagate_cookie_to(
         &self,
         http_client: &Arc<tokio::sync::Mutex<HttpClient>>,
     ) -> Result<(), AppError> {
         let _op = self.auth_op.lock().await;
-        let cookie = self.current_auth_cookie();
+        let has_user = self.cached_user.lock().await.is_some();
+        let cookie = if has_user {
+            self.current_auth_cookie()
+        } else {
+            None
+        };
         let client = http_client.lock().await;
         client.clear_auth();
         match cookie {
@@ -543,6 +568,13 @@ impl SdkAuthClient {
             }
             None => Err(AppError::Auth("認証Cookieが見つかりません".to_string())),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_test_auth_cookie_without_user(&self, cookie_value: &str) {
+        let _op = self.auth_op.lock().await;
+        self.set_auth_cookie(cookie_value);
+        *self.cached_user.lock().await = None;
     }
 
     /// HTTP jarのクリアを認証更新と直列化する(logout後の旧値復活を防ぐ)。
@@ -793,6 +825,118 @@ mod tests {
         ));
         let result = client.propagate_cookie_to(&http).await;
         assert!(matches!(result, Err(AppError::Auth(_))));
+    }
+
+    #[tokio::test]
+    async fn test_unestablished_cookie_without_cached_user_is_rejected() {
+        let (client, _temp) = create_test_client();
+        let http = Arc::new(tokio::sync::Mutex::new(
+            HttpClient::new().expect("HTTPクライアントの作成に失敗"),
+        ));
+
+        client.set_auth_cookie("pending_2fa_cookie");
+        assert!(client.cached_user().await.is_none());
+
+        assert!(matches!(
+            client.propagate_cookie_to(&http).await,
+            Err(AppError::Auth(_))
+        ));
+        assert!(client
+            .get_current_user_from_memory()
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn test_cancel_two_factor_clears_pending_and_preserves_established() {
+        let (client, _temp) = create_test_client();
+        let http = Arc::new(tokio::sync::Mutex::new(
+            HttpClient::new().expect("HTTPクライアントの作成に失敗"),
+        ));
+
+        client.set_auth_cookie("pending_2fa_cookie");
+        client.cancel_two_factor(&http).await;
+        assert_eq!(client.current_auth_cookie(), None);
+
+        client.set_auth_cookie("established_cookie");
+        *client.cached_user.lock().await = Some(CurrentUser {
+            id: "usr_ok".to_string(),
+            username: "ok".to_string(),
+            display_name: "OK".to_string(),
+            two_factor_auth_enabled: true,
+            profile_icon_url: None,
+            presence: None,
+        });
+        client.cancel_two_factor(&http).await;
+        assert_eq!(
+            client.current_auth_cookie().as_deref(),
+            Some("established_cookie")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_verify_two_factor_clears_cookie_when_get_current_user_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let header_end = pos + 4;
+                            let headers = String::from_utf8_lossy(&req[..header_end]);
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(header_end + content_len);
+                        }
+                    }
+                    if expected_total.is_some_and(|total| req.len() >= total) {
+                        break;
+                    }
+                }
+                let response = if idx == 0 {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"verified\":true}"
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let (client, _temp) = create_test_client();
+        client.config.lock().await.base_path = format!("http://{}", addr);
+        client.set_auth_cookie("pending_2fa_cookie");
+
+        let err = client
+            .verify_two_factor("123456", TWO_FACTOR_TOTP, false)
+            .await;
+        assert!(err.is_err());
+        assert_eq!(client.current_auth_cookie(), None);
+        assert!(client.cached_user().await.is_none());
+        server.await.unwrap();
     }
 
     #[tokio::test]

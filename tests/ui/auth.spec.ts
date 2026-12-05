@@ -1,5 +1,5 @@
 import { $, browser, expect } from '@wdio/globals';
-import { mockCommands, setReactInput } from './mocks.js';
+import { getMockCommand, mockCommands, setReactInput } from './mocks.js';
 
 const E2E_USER = {
   id: 'u1',
@@ -42,11 +42,14 @@ describe('auth (Layer A)', () => {
     await browser.url('/');
     await mockCommands({
       login: { success: true, requiresTwoFactor: ['totp'], username: 'e2e' },
-      logout: null,
+      cancel_two_factor: null,
     });
     await fillLogin();
     await expect($('h1')).toHaveText('二要素認証');
     await $('//button[normalize-space()="ログイン画面に戻る"]').click();
     await expect($('#login-username')).toBeDisplayed();
+    const cancelMock = getMockCommand('cancel_two_factor');
+    await cancelMock?.update();
+    expect(cancelMock?.mock.calls.length).toBe(1);
   });
 });

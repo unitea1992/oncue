@@ -126,11 +126,24 @@ pub async fn verify_two_factor(
 }
 
 #[tauri::command]
-pub async fn logout(state: State<'_, AppState>) -> Result<(), AppError> {
+pub async fn cancel_two_factor(state: State<'_, AppState>) -> Result<(), AppError> {
+    cancel_two_factor_inner(&state).await;
+    Ok(())
+}
+
+pub(crate) async fn cancel_two_factor_inner(state: &AppState) {
+    let _lifecycle = state.auth_lifecycle.lock().await;
+    state
+        .sdk_auth_client
+        .cancel_two_factor(&state.http_client)
+        .await;
+}
+
+pub(crate) async fn logout_inner(state: &AppState) -> Result<(), AppError> {
     // 共通command境界。監視停止→WS切断→SDK→HTTP clear全体を保持する。
     // stop_monitoring側は取得しない合意のためデッドロックしない。
     let _lifecycle = state.auth_lifecycle.lock().await;
-    // 順序: 監視停止→WS切断→SDKログアウト→HTTP認証クリア
+    // 順序: 監視停止→WS切断→SDKログアウト→HTTP認証クリア→ログレベル復元
     state.monitor_service.stop_monitoring().await;
     state.websocket_service.disconnect().await;
 
@@ -140,5 +153,48 @@ pub async fn logout(state: State<'_, AppState>) -> Result<(), AppError> {
         .sdk_auth_client
         .clear_http_cookie(&state.http_client)
         .await;
+    state
+        .log_writer
+        .lock()
+        .await
+        .set_level(crate::logging::LogLevel::Info);
     result
+}
+
+#[tauri::command]
+pub async fn logout(state: State<'_, AppState>) -> Result<(), AppError> {
+    logout_inner(&state).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logging::LogLevel;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn logout_resets_log_writer_level_to_info() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = AppState::new_with_base_dir(dir.path()).expect("state");
+        state.log_writer.lock().await.set_level(LogLevel::Debug);
+
+        logout_inner(&state).await.expect("logout");
+
+        assert_eq!(state.log_writer.lock().await.level(), LogLevel::Info);
+    }
+
+    #[tokio::test]
+    async fn cancel_two_factor_clears_pending_cookie_only() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = AppState::new_with_base_dir(dir.path()).expect("state");
+
+        state
+            .sdk_auth_client
+            .set_test_auth_cookie_without_user("pending_2fa_cookie")
+            .await;
+        assert!(state.sdk_auth_client.current_auth_cookie().is_some());
+
+        cancel_two_factor_inner(&state).await;
+        assert_eq!(state.sdk_auth_client.current_auth_cookie(), None);
+    }
 }

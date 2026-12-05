@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   api,
   formatInvokeError,
@@ -20,8 +20,8 @@ interface AuthContextType {
   login: (username: string, password: string, rememberSession: boolean) => Promise<boolean>;
   verifyTwoFactor: (code: string, method: TwoFactorMethod, rememberSession: boolean) => Promise<boolean>;
   logout: () => Promise<void>;
-  /** 2FA待ちの取消。IPCなしで2FA状態だけ戻し、ログイン入力は保持する。 */
-  cancelTwoFactor: () => void;
+  /** 2FA待ちの取消。バックエンドの未確定Cookieを破棄し、ログイン入力は保持する。 */
+  cancelTwoFactor: () => Promise<void>;
   clearError: () => void;
 }
 
@@ -35,6 +35,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [requiresTwoFactor, setRequiresTwoFactor] = useState<string[] | null>(null);
   const [pendingUsername, setPendingUsername] = useState('');
+  const cancelInFlightRef = useRef<Promise<void> | null>(null);
 
   const checkSession = useCallback(async () => {
     try {
@@ -57,6 +58,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setError(null);
       setRequiresTwoFactor(null);
       setPendingUsername('');
+
+      if (cancelInFlightRef.current) {
+        await cancelInFlightRef.current;
+      }
 
       const result = await api.auth.login(username, password, rememberSession);
       if (result.user) {
@@ -117,10 +122,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const cancelTwoFactor = useCallback(() => {
-    setRequiresTwoFactor(null);
-    setPendingUsername('');
-    setError(null);
+  const cancelTwoFactor = useCallback(async () => {
+    setLoading(true);
+    const pending = (async () => {
+      try {
+        await api.auth.cancelTwoFactor();
+      } catch {
+        // IPC失敗時もログイン入力画面へ戻せるようにする。
+      }
+    })();
+    cancelInFlightRef.current = pending;
+    try {
+      await pending;
+    } finally {
+      if (cancelInFlightRef.current === pending) {
+        cancelInFlightRef.current = null;
+      }
+      setRequiresTwoFactor(null);
+      setPendingUsername('');
+      setError(null);
+      setLoading(false);
+    }
   }, []);
 
   const clearError = useCallback(() => {

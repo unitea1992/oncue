@@ -319,6 +319,7 @@ export const api = {
         method,
         rememberSession,
       }),
+    cancelTwoFactor: () => invoke<void>('cancel_two_factor'),
     logout: () => invoke<void>('logout'),
   },
 

@@ -84,7 +84,7 @@ export function LoginPage() {
                 このアカウントの二要素認証の方式には、まだ対応していません。
                 {'\n'}認証アプリかメールの方式を有効にしてから、もう一度ログインしてください。
               </p>
-              <button type="button" onClick={cancelTwoFactor}>
+              <button type="button" onClick={cancelTwoFactor} disabled={loading}>
                 ログイン画面に戻る
               </button>
             </>
