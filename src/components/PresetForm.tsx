@@ -446,7 +446,7 @@ export function PresetForm({ preset, onSave, onCancel }: PresetFormProps) {
               aria-describedby="event-instance-hint"
             />
             <p id="event-instance-hint" className="hint">
-              入れると、名前にこの語を含む会場だけに入ります。
+              入れると、インスタンスの表示名に完全一致した会場だけに自動で入ります（部分一致やワールド名一致は手動選択になります）。
               <br />
               大文字と小文字、全角と半角は区別しません。
             </p>
