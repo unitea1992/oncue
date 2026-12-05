@@ -1,4 +1,4 @@
-use crate::domain::models::{ApiBudgetEstimate, AppError, Candidate};
+use crate::domain::models::{ApiBudgetEstimate, AppError, Candidate, CandidateDisplayName};
 use crate::infra::http_client::HttpClient;
 use crate::services::{base_poll_interval_secs, count_base_polls};
 use chrono::{DateTime, Utc};
@@ -83,7 +83,7 @@ impl VrchatApiService {
         candidates: &mut [Candidate],
     ) -> Result<(), AppError> {
         for candidate in candidates.iter_mut() {
-            if candidate.display_name.is_some() {
+            if candidate.display_name.is_instance_name() {
                 continue;
             }
             let probed = match self
@@ -94,7 +94,8 @@ impl VrchatApiService {
                 Err(err) if is_abortable_name_lookup_error(&err) => return Err(err),
                 Err(_) => None,
             };
-            candidate.display_name = name_or_world_name(probed, candidate.world_name.as_deref());
+            candidate.display_name =
+                CandidateDisplayName::resolve_lookup(probed, candidate.world_name.as_deref());
         }
         Ok(())
     }
@@ -316,12 +317,8 @@ impl DetailedInstance {
             } else {
                 self.world_id.clone()
             },
-            // 空文字は名前なしとして扱う（名前条件の判定を誤らせない）。
-            // 名前なしは監視側で詳細から取り直し、それでも空ならワールド名で代える。
-            display_name: self
-                .display_name
-                .clone()
-                .filter(|name| !name.trim().is_empty()),
+            // 空文字は名前未取得として扱う（名前条件の判定を誤らせない）。
+            display_name: CandidateDisplayName::from_instance_name(self.display_name.clone()),
             world_name: self
                 .world
                 .as_ref()
@@ -335,13 +332,6 @@ impl DetailedInstance {
             calendar_entry_id: self.calendar_entry_id.clone(),
         }
     }
-}
-
-/// 詳細で取れた会場名を優先し、空ならワールド名で代える。どちらも空ならNone。
-fn name_or_world_name(probed: Option<String>, world_name: Option<&str>) -> Option<String> {
-    probed
-        .filter(|name| !name.trim().is_empty())
-        .or_else(|| world_name.map(str::to_string))
 }
 
 /// 1GET応答の一覧を候補へ写す。
@@ -789,7 +779,9 @@ mod tests {
         assert_eq!(keys.iter().filter(|k| *k == "displayName").count(), 1);
         let response: UserGroupInstancesResponse = serde_json::from_value(raw).unwrap();
         let candidates = candidates_from_detailed(&response.instances);
-        assert!(candidates.iter().all(|c| c.display_name.is_none()));
+        assert!(candidates
+            .iter()
+            .all(|c| c.display_name.is_lookup_pending()));
     }
 
     #[test]
@@ -812,44 +804,45 @@ mod tests {
             }))
             .unwrap()
         };
-        // 会場名が空でも、ここではワールド名を会場名へ混ぜない（詳細の取り直しを先に行うため）。
         let unnamed = instance(serde_json::json!("")).to_candidate();
-        assert_eq!(unnamed.display_name, None);
+        assert_eq!(unnamed.display_name, CandidateDisplayName::LookupPending);
         assert_eq!(unnamed.world_name.as_deref(), Some("Event_第2インスタンス"));
         assert_eq!(
             instance(serde_json::Value::Null)
                 .to_candidate()
                 .display_name,
-            None
+            CandidateDisplayName::LookupPending
         );
         assert_eq!(
             instance(serde_json::json!("Test Event"))
                 .to_candidate()
-                .display_name
-                .as_deref(),
-            Some("Test Event")
+                .display_name,
+            CandidateDisplayName::Instance("Test Event".to_string())
         );
     }
 
     #[test]
-    fn name_or_world_name_prefers_probed_then_world() {
+    fn resolve_lookup_separates_instance_name_world_fallback_and_unnamed() {
         assert_eq!(
-            name_or_world_name(Some("Probed".into()), Some("World")).as_deref(),
-            Some("Probed")
+            CandidateDisplayName::resolve_lookup(Some("Probed".into()), Some("World")),
+            CandidateDisplayName::Instance("Probed".to_string())
         );
         assert_eq!(
-            name_or_world_name(Some("  ".into()), Some("World")).as_deref(),
-            Some("World")
+            CandidateDisplayName::resolve_lookup(Some("  ".into()), Some("World")),
+            CandidateDisplayName::WorldFallback("World".to_string())
         );
         assert_eq!(
-            name_or_world_name(None, Some("World")).as_deref(),
-            Some("World")
+            CandidateDisplayName::resolve_lookup(None, Some("World")),
+            CandidateDisplayName::WorldFallback("World".to_string())
         );
-        assert_eq!(name_or_world_name(None, None), None);
+        assert_eq!(
+            CandidateDisplayName::resolve_lookup(None, None),
+            CandidateDisplayName::ResolvedUnnamed
+        );
     }
 
     #[test]
-    fn unnamed_candidate_with_world_name_becomes_target_for_manual_check() {
+    fn unnamed_candidate_with_world_name_routes_to_manual_selection() {
         let instance = |display_name: serde_json::Value| -> Candidate {
             serde_json::from_value::<DetailedInstance>(serde_json::json!({
                 "id": "inst_1",
@@ -870,31 +863,32 @@ mod tests {
             .to_candidate()
         };
 
-        // 名前なしのままでは、名前の条件を確認できない。
         let unnamed = vec![instance(serde_json::Value::Null)];
         assert!(matches!(
-            crate::domain::models::select_candidate(None, Some("event hall"), &unnamed),
+            crate::domain::models::select_candidate(None, Some("Test Event Hall"), &unnamed),
             crate::domain::models::CandidateSelection::Unverifiable(_)
         ));
 
-        // 詳細でも空ならワールド名で代えるので、条件に一致して対象になる。
         let mut filled = unnamed;
         for c in filled.iter_mut() {
-            c.display_name = name_or_world_name(None, c.world_name.as_deref());
+            c.display_name = CandidateDisplayName::resolve_lookup(None, c.world_name.as_deref());
         }
-        let selection = crate::domain::models::select_candidate(None, Some("event hall"), &filled);
         assert_eq!(
-            selection.target().and_then(|c| c.display_name),
-            Some("Test Event Hall".to_string())
-        );
-
-        // 名前のある会場はそのまま。
-        let named = instance(serde_json::json!("Named Venue"));
-        assert_eq!(
-            name_or_world_name(None, named.world_name.as_deref()).as_deref(),
+            filled[0].display_name.as_display_str(),
             Some("Test Event Hall")
         );
-        assert_eq!(named.display_name.as_deref(), Some("Named Venue"));
+        let selection =
+            crate::domain::models::select_candidate(None, Some("Test Event Hall"), &filled);
+        assert!(matches!(
+            selection,
+            crate::domain::models::CandidateSelection::Ambiguous(_)
+        ));
+
+        let named = instance(serde_json::json!("Named Venue"));
+        assert_eq!(
+            named.display_name,
+            CandidateDisplayName::Instance("Named Venue".to_string())
+        );
     }
 
     #[test]
@@ -1151,7 +1145,7 @@ mod tests {
                     location: "wrld_a:1~group(grp_test)".to_string(),
                     instance_id: "1~group(grp_test)".to_string(),
                     world_id: "wrld_a".to_string(),
-                    display_name: None,
+                    display_name: CandidateDisplayName::LookupPending,
                     world_name: Some("World A".to_string()),
                     member_count: 1,
                     has_capacity_for_you: Some(true),
@@ -1164,7 +1158,7 @@ mod tests {
                     location: "wrld_b:2~group(grp_test)".to_string(),
                     instance_id: "2~group(grp_test)".to_string(),
                     world_id: "wrld_b".to_string(),
-                    display_name: None,
+                    display_name: CandidateDisplayName::LookupPending,
                     world_name: Some("World B".to_string()),
                     member_count: 1,
                     has_capacity_for_you: Some(true),

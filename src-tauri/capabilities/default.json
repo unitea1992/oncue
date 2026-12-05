@@ -7,6 +7,20 @@
     "core:default",
     "core:window:allow-set-title",
     "core:window:allow-set-theme",
-    "opener:default"
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://tauri.app/" },
+        { "url": "https://www.rust-lang.org/" },
+        { "url": "https://react.dev/" },
+        { "url": "https://www.typescriptlang.org/" },
+        { "url": "https://vite.dev/" },
+        { "url": "https://developer.microsoft.com/en-us/microsoft-edge/webview2/" },
+        { "url": "https://vrchat.community/" },
+        { "url": "https://crates.io/crates/vrchatapi" },
+        { "url": "https://lucide.dev/" },
+        { "url": "https://github.com/xotypeco/big_shoulders" }
+      ]
+    }
   ]
 }

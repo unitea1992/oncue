@@ -5,12 +5,17 @@
 //! 通信awaitは状態ロックの外で行う。Cookie確立後はBasic資格情報を解放する。
 
 use crate::domain::models::AppError;
-use crate::infra::http_client::{CurrentUser, HttpClient, FORBIDDEN_MESSAGE};
+#[cfg(test)]
+use crate::infra::http_client::build_test_reqwest_client;
+use crate::infra::http_client::{
+    add_host_only_secure_auth_cookie, build_reqwest_client, CurrentUser, HttpClient,
+    FORBIDDEN_MESSAGE, VRCHAT_API_BASE_URL,
+};
 use crate::services::APP_USER_AGENT;
 use crate::storage::{SessionData, SessionStore};
 use reqwest::cookie::{CookieStore, Jar};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 use vrchatapi::apis::{authentication_api, configuration::Configuration};
@@ -65,7 +70,7 @@ pub enum SdkLoginResult {
 pub struct SdkAuthClient {
     config: Mutex<Configuration>,
     session_store: Arc<SessionStore>,
-    cookie_jar: Arc<Jar>, // SDKのCookieJarにアクセスするため保持
+    cookie_jar: RwLock<Arc<Jar>>,
     /// 認証の参照・更新(login/verify/logout/復元/伝搬)を直列化する。
     /// 取得順はauth_op→HTTPで固定し、逆順取得はしない。
     auth_op: Mutex<()>,
@@ -76,19 +81,28 @@ pub struct SdkAuthClient {
 }
 
 impl SdkAuthClient {
+    fn build_client_for_base_path(
+        base_path: &str,
+        cookie_jar: Arc<Jar>,
+    ) -> Result<reqwest::Client, AppError> {
+        #[cfg(test)]
+        if base_path.starts_with("http://127.0.0.1") || base_path.starts_with("http://localhost") {
+            return build_test_reqwest_client(cookie_jar).map_err(|e| {
+                AppError::Network(format!("HTTPクライアントの作成に失敗しました: {}", e))
+            });
+        }
+        let _ = base_path;
+        build_reqwest_client(cookie_jar)
+            .map_err(|e| AppError::Network(format!("HTTPクライアントの作成に失敗しました: {}", e)))
+    }
+
     /// 新しいSdkAuthClientインスタンスを作成
     pub fn new(session_store: Arc<SessionStore>) -> Result<Self, AppError> {
-        // CookieJarを作成し、クライアントに設定
         let cookie_jar = Arc::new(Jar::default());
-        let client = reqwest::Client::builder()
-            .cookie_provider(cookie_jar.clone())
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|e| {
-                AppError::Network(format!("HTTPクライアントの作成に失敗しました: {}", e))
-            })?;
+        let client = build_reqwest_client(cookie_jar.clone()).map_err(|e| {
+            AppError::Network(format!("HTTPクライアントの作成に失敗しました: {}", e))
+        })?;
 
-        // SDK準拠: Configuration::default() を使用しつつ必要なフィールドを設定
         // Configurationは#[non_exhaustive]のため、既定値から必要な項目だけ上書きする。
         let mut config = Configuration::default();
         config.user_agent = Some(APP_USER_AGENT.to_string());
@@ -97,17 +111,25 @@ impl SdkAuthClient {
         Ok(Self {
             config: Mutex::new(config),
             session_store,
-            cookie_jar,
+            cookie_jar: RwLock::new(cookie_jar),
             auth_op: Mutex::new(()),
             restored: AtomicBool::new(false),
             cached_user: Mutex::new(None),
         })
     }
 
+    fn current_jar(&self) -> Arc<Jar> {
+        self.cookie_jar
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// CookieJarからauth cookieを抽出
     pub fn current_auth_cookie(&self) -> Option<String> {
-        let url = "https://api.vrchat.cloud/api/1".parse().ok()?;
-        let cookies = self.cookie_jar.cookies(&url)?;
+        let url = VRCHAT_API_BASE_URL.parse().ok()?;
+        let jar = self.current_jar();
+        let cookies = jar.cookies(&url)?;
         let cookie_str = cookies.to_str().ok()?;
 
         // "auth=xxx;..." からauth cookieを抽出
@@ -117,25 +139,46 @@ impl SdkAuthClient {
         })
     }
 
-    /// CookieJarにauth cookieを設定
-    fn set_auth_cookie(&self, cookie_value: &str) {
-        let url = "https://api.vrchat.cloud/api/1".parse().unwrap();
-        let cookie = format!("auth={}; Domain=api.vrchat.cloud; Path=/", cookie_value);
-        self.cookie_jar.add_cookie_str(&cookie, &url);
+    /// CookieJarにauth cookieを設定（HostOnly・Secure・不正文字拒否）
+    fn set_auth_cookie(&self, cookie_value: &str) -> Result<(), AppError> {
+        let url = VRCHAT_API_BASE_URL
+            .parse()
+            .map_err(|_| AppError::InvalidInput("APIのURLが不正です。".to_string()))?;
+        let jar = self.current_jar();
+        add_host_only_secure_auth_cookie(&jar, &url, cookie_value)
     }
 
-    fn clear_auth_cookie(&self) {
-        let url = "https://api.vrchat.cloud/api/1".parse().unwrap();
-        let cookie =
-            "auth=; Domain=api.vrchat.cloud; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
-        self.cookie_jar.add_cookie_str(cookie, &url);
+    /// CookieJar と reqwest::Client を再構築し、twoFactorAuth を含む全 Cookie を破棄する。
+    async fn rebuild_http_session(&self) -> Result<(), AppError> {
+        let mut config = self.config.lock().await;
+        let new_jar = Arc::new(Jar::default());
+        let new_client = Self::build_client_for_base_path(&config.base_path, new_jar.clone())?;
+        config.client = new_client.into();
+        config.basic_auth = None;
+        *self.cookie_jar.write().unwrap_or_else(|e| e.into_inner()) = new_jar;
+        Ok(())
     }
 
-    /// 新規login開始時の取り違え防止。旧Cookieとメモリ正本を捨てる。
+    async fn reset_http_session_best_effort(&self) {
+        if let Err(e) = self.rebuild_http_session().await {
+            warn!(
+                "HTTPセッションの再構築に失敗したため既存Cookieを失効させます: {}",
+                e
+            );
+            if let Ok(url) = VRCHAT_API_BASE_URL.parse() {
+                self.current_jar().add_cookie_str(
+                    "auth=; Path=/; Secure; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+                    &url,
+                );
+            }
+        }
+    }
+
+    /// 新規login開始時の取り違え防止。旧CookieJarとメモリ正本を捨てる。
     /// 保存セッションは残し、確立・失敗後の永続化方針に従う。
     pub async fn reset_for_new_login(&self) {
         let _op = self.auth_op.lock().await;
-        self.clear_auth_cookie();
+        self.reset_http_session_best_effort().await;
         *self.cached_user.lock().await = None;
     }
 
@@ -201,7 +244,7 @@ impl SdkAuthClient {
     ) -> Result<CurrentUser, AppError> {
         // 保存に失敗したらJarに残ったCookieも捨て、中途半端な確立を残さない。
         if let Err(e) = self.persist_session_if_requested(&user, remember_session) {
-            self.clear_auth_cookie();
+            self.reset_http_session_best_effort().await;
             return Err(e);
         }
         let current = CurrentUser::from(user);
@@ -338,7 +381,7 @@ impl SdkAuthClient {
             Err(e) => {
                 error!("SDKログインエラー: {:?}", e);
                 // 失敗時の保留Cookieを残さず、次の試行・放棄時の中途半端な復活を断つ。
-                self.clear_auth_cookie();
+                self.reset_http_session_best_effort().await;
                 Err(self.convert_sdk_error(e))
             }
         }
@@ -390,7 +433,7 @@ impl SdkAuthClient {
         let user_result = match authentication_api::get_current_user(&snapshot).await {
             Ok(result) => result,
             Err(e) => {
-                self.clear_auth_cookie();
+                self.reset_http_session_best_effort().await;
                 *self.cached_user.lock().await = None;
                 let detail = self.convert_sdk_error(e);
                 return Err(AppError::Auth(format!(
@@ -406,7 +449,7 @@ impl SdkAuthClient {
                 self.finish_authenticated_user(user, remember_session).await
             }
             vrchatapi::models::CurrentUserLoginResponse::RequiresTwoFactorAuth(_) => {
-                self.clear_auth_cookie();
+                self.reset_http_session_best_effort().await;
                 *self.cached_user.lock().await = None;
                 Err(AppError::Auth(
                     "予期しない認証状態です。再度ログインしてください。".to_string(),
@@ -487,8 +530,12 @@ impl SdkAuthClient {
         }
 
         // auth_op配下のためlogoutとの干渉はなく、世代guardは不要。
-        // CookieJarに復元。起動時は過剰な /auth 検証を避け、保存済みメタデータでUIを復元する。
-        self.set_auth_cookie(&session.auth_cookie);
+        // CookieJarに復元。不正形式のCookieは破棄して未ログイン扱いとする。
+        if self.set_auth_cookie(&session.auth_cookie).is_err() {
+            warn!("保存済みセッションの認証Cookie形式が不正なためクリアします");
+            let _ = self.session_store.clear();
+            return Ok(None);
+        }
         let user = CurrentUser {
             id: session.user_id,
             username: session.username.clone(),
@@ -531,8 +578,8 @@ impl SdkAuthClient {
         let snapshot = self.config.lock().await.clone();
         let _ = authentication_api::logout(&snapshot).await;
 
-        // 稼働中の設定に平文資格情報は置かない方針のため、消す対象はCookieと正本のみ。
-        self.clear_auth_cookie();
+        // CookieJar と Client を再構築し、twoFactorAuth を含む同一プロセス内 Cookie を完全消去する。
+        let rebuild_result = self.rebuild_http_session().await;
         *self.cached_user.lock().await = None;
 
         // セッションをクリア
@@ -540,6 +587,7 @@ impl SdkAuthClient {
             error!("セッションクリアに失敗: {}", e);
             AppError::Storage(format!("セッションの削除に失敗しました: {}", e))
         })?;
+        rebuild_result?;
 
         info!("ログアウト完了");
         Ok(())
@@ -551,7 +599,7 @@ impl SdkAuthClient {
         if self.cached_user.lock().await.is_some() {
             return;
         }
-        self.clear_auth_cookie();
+        self.reset_http_session_best_effort().await;
         http_client.lock().await.clear_auth();
     }
 
@@ -568,13 +616,10 @@ impl SdkAuthClient {
         } else {
             None
         };
-        let client = http_client.lock().await;
+        let mut client = http_client.lock().await;
         client.clear_auth();
         match cookie {
-            Some(value) => {
-                client.with_auth_cookie(&value);
-                Ok(())
-            }
+            Some(value) => client.with_auth_cookie(&value),
             None => Err(AppError::Auth("認証Cookieが見つかりません".to_string())),
         }
     }
@@ -582,13 +627,18 @@ impl SdkAuthClient {
     #[cfg(test)]
     pub(crate) async fn set_test_auth_cookie_without_user(&self, cookie_value: &str) {
         let _op = self.auth_op.lock().await;
-        self.set_auth_cookie(cookie_value);
+        self.set_auth_cookie(cookie_value)
+            .expect("valid test auth cookie");
         *self.cached_user.lock().await = None;
     }
 
     #[cfg(test)]
     pub(crate) async fn set_test_base_path(&self, base_path: String) {
-        self.config.lock().await.base_path = base_path;
+        let mut config = self.config.lock().await;
+        let jar = self.current_jar();
+        let client = Self::build_client_for_base_path(&base_path, jar).expect("test client build");
+        config.base_path = base_path;
+        config.client = client.into();
     }
 
     /// HTTP jarのクリアを認証更新と直列化する(logout後の旧値復活を防ぐ)。
@@ -797,7 +847,7 @@ mod tests {
         };
 
         // セッション保存
-        client.set_auth_cookie("test_cookie_value");
+        client.set_auth_cookie("test_cookie_value").unwrap();
         client.save_session(&user).unwrap();
 
         // セッションが保存されたことを確認
@@ -848,7 +898,7 @@ mod tests {
             HttpClient::new().expect("HTTPクライアントの作成に失敗"),
         ));
 
-        client.set_auth_cookie("pending_2fa_cookie");
+        client.set_auth_cookie("pending_2fa_cookie").unwrap();
         assert!(client.cached_user().await.is_none());
 
         assert!(matches!(
@@ -869,11 +919,11 @@ mod tests {
             HttpClient::new().expect("HTTPクライアントの作成に失敗"),
         ));
 
-        client.set_auth_cookie("pending_2fa_cookie");
+        client.set_auth_cookie("pending_2fa_cookie").unwrap();
         client.cancel_two_factor(&http).await;
         assert_eq!(client.current_auth_cookie(), None);
 
-        client.set_auth_cookie("established_cookie");
+        client.set_auth_cookie("established_cookie").unwrap();
         *client.cached_user.lock().await = Some(CurrentUser {
             id: "usr_ok".to_string(),
             username: "ok".to_string(),
@@ -941,8 +991,8 @@ mod tests {
         });
 
         let (client, _temp) = create_test_client();
-        client.config.lock().await.base_path = format!("http://{}", addr);
-        client.set_auth_cookie("pending_2fa_cookie");
+        client.set_test_base_path(format!("http://{}", addr)).await;
+        client.set_auth_cookie("pending_2fa_cookie").unwrap();
 
         let err = client
             .verify_two_factor("123456", TWO_FACTOR_TOTP, false)
@@ -959,7 +1009,7 @@ mod tests {
 
         // 初回は保存が無いのでNone。以降は保存を見に行かずメモリだけを見る。
         assert!(client.check_existing_session().await.unwrap().is_none());
-        client.set_auth_cookie("memory-cookie");
+        client.set_auth_cookie("memory-cookie").unwrap();
         *client.cached_user.lock().await = Some(CurrentUser {
             id: "usr_mem".to_string(),
             username: "mem".to_string(),
@@ -973,9 +1023,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_logout_clears_session() {
+    async fn test_logout_clears_session_and_rebuilds_cookie_jar() {
         let (client, _temp) = create_test_client();
-        client.set_auth_cookie("test_session_123");
+        let api_url = VRCHAT_API_BASE_URL.parse().unwrap();
+        client.set_auth_cookie("test_session_123").unwrap();
+        client.current_jar().add_cookie_str(
+            "twoFactorAuth=remembered_device_token; Path=/; Secure",
+            &api_url,
+        );
         *client.cached_user.lock().await = Some(CurrentUser {
             id: "usr_test".to_string(),
             username: "test".to_string(),
@@ -984,16 +1039,50 @@ mod tests {
             profile_icon_url: None,
             presence: None,
         });
-        assert_eq!(
-            client.current_auth_cookie(),
-            Some("test_session_123".to_string())
-        );
+        let jar_before = client.current_jar();
+        let before_header = jar_before
+            .cookies(&api_url)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(before_header.contains("auth=test_session_123"));
+        assert!(before_header.contains("twoFactorAuth=remembered_device_token"));
         assert!(client.cached_user().await.is_some());
+
         let result = client.logout().await;
         assert!(result.is_ok());
+
+        let jar_after = client.current_jar();
+        assert!(!Arc::ptr_eq(&jar_before, &jar_after));
+        assert!(jar_after.cookies(&api_url).is_none());
         assert_eq!(client.current_auth_cookie(), None);
         assert!(client.cached_user().await.is_none());
         assert!(!client.session_store.exists());
+    }
+
+    #[test]
+    fn set_auth_cookie_enforces_host_only_secure_and_validates_value() {
+        let (client, _temp) = create_test_client();
+        for bad in ["", "val; Secure", "val\r\nx", "val\nx", "val with space"] {
+            assert!(
+                matches!(client.set_auth_cookie(bad), Err(AppError::InvalidInput(_))),
+                "bad={bad:?}"
+            );
+        }
+
+        client.set_auth_cookie("valid_sdk_token").unwrap();
+        let jar = client.current_jar();
+        let https_url = "https://api.vrchat.cloud/api/1".parse().unwrap();
+        let http_url = "http://api.vrchat.cloud/api/1".parse().unwrap();
+        let sub_url = "https://sub.api.vrchat.cloud/api/1".parse().unwrap();
+
+        assert_eq!(
+            jar.cookies(&https_url).unwrap().to_str().unwrap(),
+            "auth=valid_sdk_token"
+        );
+        assert!(jar.cookies(&http_url).is_none());
+        assert!(jar.cookies(&sub_url).is_none());
     }
 
     // test_real_login_flow / test_real_totp_verification は常時ignore・資格情報・

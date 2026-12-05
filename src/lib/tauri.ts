@@ -228,13 +228,6 @@ export interface GroupCalendarEventSummary {
   description?: string;
 }
 
-export interface PresetApiTestResult {
-  groupName: string;
-  instanceCount: number;
-  estimatedRequests: number;
-  shouldWarn: boolean;
-}
-
 export interface GroupInfoTestResult {
   groupName: string;
   shortCode?: string;
@@ -264,29 +257,6 @@ export interface InstanceCheckTestResult {
   message: string;
   /** 現在候補一覧。複数時はUI選択用（非終端）。 */
   candidates: Candidate[];
-}
-
-/** 秘密を含めない診断の書き出しの候補1件。ID類は含めない。 */
-export interface DiagnosticCandidate {
-  location: string;
-  displayName?: string | null;
-  full: boolean;
-  hasCapacityForYou?: boolean | null;
-  queueEnabled?: boolean | null;
-  queueSize?: number | null;
-  userCount: number;
-  capacity?: number | null;
-  worldId: string;
-  calendarEntryId?: string | null;
-}
-
-/** `export_monitor_diagnostics` の応答。秘密情報は含めない。 */
-export interface MonitorDiagnostics {
-  endpointTemplate: string;
-  groupId: string;
-  candidateCount: number;
-  candidates: DiagnosticCandidate[];
-  calendarAvailable: boolean;
 }
 
 export interface ApiActionTestResult {
@@ -348,14 +318,6 @@ export const api = {
 
   system: {
     checkPreflight: () => invoke<PreflightResult>('check_preflight'),
-    getPortablePathsInfo: () =>
-      invoke<{
-        dataDir: string;
-        cacheDir: string;
-        logsDir: string;
-        sessionFile: string;
-        presetsFile: string;
-      }>('get_portable_paths_info'),
   },
 
   monitor: {
@@ -365,13 +327,8 @@ export const api = {
     /** 現在の実行に対する候補選択。スナップショットの `generation` と `location` を渡す。 */
     selectCandidate: (generation: number, location: string) =>
       invoke<void>('select_monitor_candidate', { generation, location }),
-    /** 秘密を含めない診断の書き出し。候補件数・容量・キュー・`calendarEntryId` のみ返す。 */
-    exportDiagnostics: (presetId: string) =>
-      invoke<MonitorDiagnostics>('export_monitor_diagnostics', { presetId }),
     getApiBudgetEstimate: (presetId: string) =>
       invoke<ApiBudgetEstimate>('get_api_budget_estimate', { presetId }),
-    testPresetApi: (presetId: string) =>
-      invoke<PresetApiTestResult>('test_preset_api', { presetId }),
     testGroupInfo: (presetId: string) =>
       invoke<GroupInfoTestResult>('test_group_info', { presetId }),
     testInstanceCheck: (presetId: string) =>

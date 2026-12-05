@@ -1,6 +1,7 @@
 use crate::domain::models::{
     select_candidate, target_calendar_entry_id_for_schedule, AppError, Candidate,
-    CandidateSelection, MonitorConfig, MonitorSnapshot, MonitorState, PendingTarget, StopReason,
+    CandidateDisplayName, CandidateSelection, MonitorConfig, MonitorSnapshot, MonitorState,
+    PendingTarget, StopReason,
 };
 use crate::logging::{LogEvent, LogLevel, LogWriter};
 use crate::services::join_service::JoinService;
@@ -47,8 +48,8 @@ struct RunContext {
     notified_selection: bool,
     /// 会場は見えているが待機している理由を最後に通常ログへ出した文。同じ内容は繰り返さない。
     last_wait_note: Option<String>,
-    /// 一覧で名前が空だった会場を、詳細から取り直した結果。名前が取れるまで間隔を空けて数回だけ取り直す。
-    looked_up_names: HashMap<String, NameLookup>,
+    /// 一覧で名前が空だった会場を、詳細から取り直したキャッシュ（上限超過時は古いエントリから削除）。
+    looked_up_names: NameLookupCache,
     /// 応答のフィールド名をデバッグログへ出したか。1実行に1回だけ出す。
     logged_instance_keys: bool,
 }
@@ -187,7 +188,7 @@ fn describe_seen_candidates(candidates: &[Candidate]) -> String {
             };
             format!(
                 "{}（{}）",
-                c.display_name.as_deref().unwrap_or("名前なし"),
+                c.display_name.as_display_str().unwrap_or("名前なし"),
                 state
             )
         })
@@ -195,7 +196,10 @@ fn describe_seen_candidates(candidates: &[Candidate]) -> String {
         .join("、")
 }
 
-/// 名前を詳細から取り直す上限回数と間隔。会場の名前が後から付く場合に備えつつ、問い合わせを増やしすぎない。
+/// 名前詳細取得の 1 ポール上限・キャッシュ上限・再試行間隔。
+/// CandidateChooser 用の表示名取得を維持しつつ、1 ポールあたりの追加リクエスト数とメモリ使用量を抑える。
+const MAX_NAME_LOOKUPS_PER_POLL: usize = 3;
+const MAX_LOOKED_UP_NAMES_CACHE: usize = 256;
 const NAME_LOOKUP_MAX_ATTEMPTS: u32 = 5;
 const NAME_LOOKUP_RETRY_SECS: u64 = 60;
 
@@ -204,6 +208,7 @@ struct NameLookup {
     name: Option<String>,
     attempts: u32,
     last_attempt: std::time::Instant,
+    last_used_seq: u64,
 }
 
 impl NameLookup {
@@ -211,6 +216,70 @@ impl NameLookup {
         self.name.is_none()
             && self.attempts < NAME_LOOKUP_MAX_ATTEMPTS
             && self.last_attempt.elapsed().as_secs() >= NAME_LOOKUP_RETRY_SECS
+    }
+}
+
+/// 名前取得結果の上限付き LRU キャッシュ。
+struct NameLookupCache {
+    entries: HashMap<String, NameLookup>,
+    next_seq: u64,
+    max_entries: usize,
+}
+
+impl NameLookupCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_seq: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        seq
+    }
+
+    fn get(&self, location: &str) -> Option<&NameLookup> {
+        self.entries.get(location)
+    }
+
+    fn get_and_touch(&mut self, location: &str) -> Option<Option<String>> {
+        let seq = self.bump_seq();
+        let entry = self.entries.get_mut(location)?;
+        entry.last_used_seq = seq;
+        Some(entry.name.clone())
+    }
+
+    fn record(
+        &mut self,
+        location: String,
+        name: Option<String>,
+        attempts: u32,
+        last_attempt: std::time::Instant,
+    ) {
+        let seq = self.bump_seq();
+        self.entries.insert(
+            location,
+            NameLookup {
+                name,
+                attempts,
+                last_attempt,
+                last_used_seq: seq,
+            },
+        );
+        while self.entries.len() > self.max_entries {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
     }
 }
 
@@ -508,7 +577,7 @@ impl MonitorService {
             extensions_used: 0,
             notified_selection: false,
             last_wait_note: None,
-            looked_up_names: HashMap::new(),
+            looked_up_names: NameLookupCache::new(MAX_LOOKED_UP_NAMES_CACHE),
             logged_instance_keys: false,
         };
         lifecycle.task = Some(tokio::spawn(async move {
@@ -890,20 +959,36 @@ impl MonitorService {
         }
     }
 
-    /// 一覧で名前が空の会場は、詳細を1回だけ取得して名前を補う。
-    /// RateLimit/Auth/Forbiddenは即中断して上位へ伝播し、その他の失敗のみ監視を継続する。
+    /// 一覧で名前が空の会場は、1 ポールあたり上限件数まで詳細を取得してキャッシュへ記録する。
+    /// RateLimit/Auth/Forbidden は即中断して上位へ伝播し、その他の失敗のみ監視を継続する。
     async fn fill_missing_names(
         &self,
         ctx: &mut RunContext,
         candidates: &mut [Candidate],
     ) -> Result<(), AppError> {
-        for candidate in candidates.iter_mut() {
-            if candidate.display_name.is_some() {
-                continue;
-            }
-            let previous = ctx.looked_up_names.get(&candidate.location);
-            if previous.is_none_or(NameLookup::due) {
+        let mut lookups_this_poll = 0usize;
+
+        // 未取得の候補を優先し、残枠があれば再試行期限を迎えた候補を問い合わせる。
+        for retry_pass in [false, true] {
+            for candidate in candidates.iter() {
+                if lookups_this_poll >= MAX_NAME_LOOKUPS_PER_POLL {
+                    break;
+                }
+                if candidate.display_name.is_instance_name() {
+                    continue;
+                }
+                let previous = ctx.looked_up_names.get(&candidate.location);
+                let should_query = if retry_pass {
+                    previous.is_some_and(NameLookup::due)
+                } else {
+                    previous.is_none()
+                };
+                if !should_query {
+                    continue;
+                }
+
                 let attempts = previous.map_or(0, |p| p.attempts) + 1;
+                lookups_this_poll += 1;
                 let found = match self
                     .vrchat_api
                     .get_instance_name(&candidate.world_id, &candidate.instance_id)
@@ -928,22 +1013,27 @@ impl MonitorService {
                         None
                     }
                 };
-                ctx.looked_up_names.insert(
+                ctx.looked_up_names.record(
                     candidate.location.clone(),
-                    NameLookup {
-                        name: found,
-                        attempts,
-                        last_attempt: std::time::Instant::now(),
-                    },
+                    found,
+                    attempts,
+                    std::time::Instant::now(),
                 );
             }
-            // 詳細でも名前が取れなければ、ワールド名で代える。会場ごとに別ワールドを立てる
-            // 運用ではワールド名が会場の見分けになる。同じワールドなら名前が重なり、自動では選ばない。
-            candidate.display_name = ctx
-                .looked_up_names
-                .get(&candidate.location)
-                .and_then(|lookup| lookup.name.clone())
-                .or_else(|| candidate.world_name.clone());
+        }
+
+        for candidate in candidates.iter_mut() {
+            if candidate.display_name.is_instance_name() {
+                continue;
+            }
+            if let Some(cached_name) = ctx.looked_up_names.get_and_touch(&candidate.location) {
+                candidate.display_name = CandidateDisplayName::resolve_lookup(
+                    cached_name,
+                    candidate.world_name.as_deref(),
+                );
+            } else {
+                candidate.display_name = CandidateDisplayName::LookupPending;
+            }
         }
         Ok(())
     }
@@ -1077,7 +1167,7 @@ impl MonitorService {
         let confirm_until = dispatch_at + Duration::seconds(CONFIRM_TIMEOUT_SECS as i64);
         let pending = PendingTarget {
             location: candidate.location.clone(),
-            display_name: candidate.display_name.clone(),
+            display_name: candidate.display_name.as_display_str().map(str::to_string),
             dispatched_at: dispatch_at,
             confirm_until,
         };
@@ -1430,7 +1520,7 @@ mod tests {
             location: location.to_string(),
             instance_id: "inst~id".to_string(),
             world_id: "wrld_test".to_string(),
-            display_name: Some(location.to_string()),
+            display_name: CandidateDisplayName::Instance(location.to_string()),
             world_name: None,
             member_count: 10,
             has_capacity_for_you: Some(joinable),
@@ -1462,6 +1552,7 @@ mod tests {
             name: name.map(str::to_string),
             attempts,
             last_attempt,
+            last_used_seq: 0,
         };
         assert!(lookup(None, 1, old).due());
         assert!(!lookup(None, 1, std::time::Instant::now()).due());
@@ -1472,7 +1563,7 @@ mod tests {
     #[test]
     fn seen_candidates_list_names_and_states_without_counts() {
         let mut nameless = pin_candidate("loc-c", true);
-        nameless.display_name = None;
+        nameless.display_name = CandidateDisplayName::ResolvedUnnamed;
         let line =
             describe_seen_candidates(&[pin_candidate("Event_第1インスタンス", false), nameless]);
         assert_eq!(line, "Event_第1インスタンス（満員）、名前なし（空きあり）");
@@ -1488,13 +1579,13 @@ mod tests {
             pin_candidate("Event_第1", true),
             pin_candidate("Other", true),
         ];
-        let selection = select_candidate(None, Some("第1"), &candidates);
+        let selection = select_candidate(None, Some("event_第１"), &candidates);
         let line = format_poll_debug(
             start,
             now,
             Some(fetched),
             &candidates,
-            Some("第1"),
+            Some("event_第１"),
             &selection,
         );
         assert!(line.contains("rtt=120ms"), "got {line}");
@@ -1570,7 +1661,7 @@ mod tests {
             extensions_used: 0,
             notified_selection: false,
             last_wait_note: None,
-            looked_up_names: HashMap::new(),
+            looked_up_names: NameLookupCache::new(MAX_LOOKED_UP_NAMES_CACHE),
             logged_instance_keys: false,
         }
     }
@@ -1698,6 +1789,180 @@ mod tests {
             PollAction::Finished(StopReason::AuthInvalid)
         ));
         assert_eq!(detail_hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[test]
+    fn name_lookup_cache_evicts_oldest_entries_at_capacity() {
+        let mut cache = NameLookupCache::new(2);
+        let now = std::time::Instant::now();
+        cache.record("loc-1".to_string(), Some("One".to_string()), 1, now);
+        cache.record("loc-2".to_string(), Some("Two".to_string()), 1, now);
+        // loc-1 を参照して最新扱いにしてから loc-3 を追加すると loc-2 が削除される。
+        assert_eq!(cache.get_and_touch("loc-1"), Some(Some("One".to_string())));
+        cache.record("loc-3".to_string(), Some("Three".to_string()), 1, now);
+
+        assert!(cache.get("loc-1").is_some());
+        assert!(cache.get("loc-2").is_none());
+        assert!(cache.get("loc-3").is_some());
+    }
+
+    #[tokio::test]
+    async fn fill_missing_names_caps_lookups_per_poll_and_caches_results() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let detail_hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = detail_hits.clone();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let first_line = req.lines().next().unwrap_or("");
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let body = if first_line.contains("wrld_1") {
+                    r#"{"displayName":"Venue 1"}"#
+                } else if first_line.contains("wrld_2") {
+                    r#"{"displayName":"Venue 2"}"#
+                } else if first_line.contains("wrld_3") {
+                    r#"{"displayName":""}"#
+                } else if first_line.contains("wrld_4") {
+                    r#"{"displayName":"Venue 4"}"#
+                } else {
+                    r#"{"displayName":""}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let service = create_test_service_with_base_url(format!("http://{}", addr));
+        let mut ctx = test_run_context(0);
+        // preferred_instance_name が未設定でも CandidateChooser 用に名前取得が動くこと。
+        ctx.config.preferred_instance_name = None;
+
+        let make_candidates = || -> Vec<Candidate> {
+            (1..=5)
+                .map(|i| Candidate {
+                    location: format!("wrld_{i}:{i}~group(grp_test)"),
+                    instance_id: format!("{i}~group(grp_test)"),
+                    world_id: format!("wrld_{i}"),
+                    display_name: CandidateDisplayName::LookupPending,
+                    world_name: if i == 5 {
+                        Some("Fallback World 5".to_string())
+                    } else {
+                        None
+                    },
+                    member_count: 5,
+                    has_capacity_for_you: Some(true),
+                    is_full: Some(false),
+                    queue_enabled: Some(false),
+                    queue_size: Some(0),
+                    calendar_entry_id: None,
+                })
+                .collect()
+        };
+
+        // 1 ポール目: 上限 3 件のみ取得され、4・5 件目は LookupPending のまま。
+        let mut first_poll = make_candidates();
+        service
+            .fill_missing_names(&mut ctx, &mut first_poll)
+            .await
+            .unwrap();
+        assert_eq!(
+            detail_hits.load(Ordering::SeqCst),
+            MAX_NAME_LOOKUPS_PER_POLL
+        );
+        assert_eq!(
+            first_poll[0].display_name,
+            CandidateDisplayName::Instance("Venue 1".to_string())
+        );
+        assert_eq!(
+            first_poll[1].display_name,
+            CandidateDisplayName::Instance("Venue 2".to_string())
+        );
+        assert_eq!(
+            first_poll[2].display_name,
+            CandidateDisplayName::ResolvedUnnamed
+        );
+        assert_eq!(
+            first_poll[3].display_name,
+            CandidateDisplayName::LookupPending
+        );
+        assert_eq!(
+            first_poll[4].display_name,
+            CandidateDisplayName::LookupPending
+        );
+        // 未取得候補が残っている間、preferred 指定時は Unverifiable になる。
+        assert!(matches!(
+            select_candidate(None, Some("Venue 1"), &first_poll),
+            CandidateSelection::Unverifiable(_)
+        ));
+
+        // 2 ポール目: 1〜3 件目はキャッシュ利用、未取得の 4・5 件目のみ追加 2 回取得する。
+        let mut second_poll = make_candidates();
+        service
+            .fill_missing_names(&mut ctx, &mut second_poll)
+            .await
+            .unwrap();
+        assert_eq!(detail_hits.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            second_poll[0].display_name,
+            CandidateDisplayName::Instance("Venue 1".to_string())
+        );
+        assert_eq!(
+            second_poll[2].display_name,
+            CandidateDisplayName::ResolvedUnnamed
+        );
+        assert_eq!(
+            second_poll[3].display_name,
+            CandidateDisplayName::Instance("Venue 4".to_string())
+        );
+        assert_eq!(
+            second_poll[4].display_name,
+            CandidateDisplayName::WorldFallback("Fallback World 5".to_string())
+        );
+
+        // 全件取得後は取得済み無名候補があっても実 displayName の完全一致を阻害しない。
+        let matched = select_candidate(None, Some("venue 1"), &second_poll);
+        assert_eq!(
+            matched.target().map(|c| c.location),
+            Some("wrld_1:1~group(grp_test)".to_string())
+        );
+        // world_name フォールバックのみの一致は自動参加せず Ambiguous（手動選択）になる。
+        assert!(matches!(
+            select_candidate(None, Some("Fallback World 5"), &second_poll),
+            CandidateSelection::Ambiguous(_)
+        ));
+
+        // 3 ポール目: 全件キャッシュ済みのため追加リクエスト 0 回。
+        let mut third_poll = make_candidates();
+        service
+            .fill_missing_names(&mut ctx, &mut third_poll)
+            .await
+            .unwrap();
+        assert_eq!(detail_hits.load(Ordering::SeqCst), 5);
 
         server.abort();
     }

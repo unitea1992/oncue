@@ -13,15 +13,6 @@ use tauri::State;
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PresetApiTestResult {
-    pub group_name: String,
-    pub instance_count: usize,
-    pub estimated_requests: u32,
-    pub should_warn: bool,
-}
-
-#[derive(Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct GroupInfoTestResult {
     pub group_name: String,
     pub short_code: Option<String>,
@@ -51,6 +42,19 @@ pub struct ApiActionTestResult {
     pub target_location: String,
     pub target_display_name: Option<String>,
     pub message: String,
+}
+
+fn require_debug_mode(state: &AppState) -> Result<(), AppError> {
+    let config = state
+        .config_store
+        .load_config()
+        .map_err(|e| AppError::Storage(format!("設定を読み込めませんでした: {}", e)))?;
+    if !config.debug_mode {
+        return Err(AppError::Forbidden(
+            "この操作はデバッグモードが有効なときだけ実行できます。".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn load_preset(state: &AppState, preset_id: &str) -> Result<Preset, AppError> {
@@ -217,46 +221,13 @@ pub async fn get_api_budget_estimate(
     }))
 }
 
-#[tauri::command]
-pub async fn test_preset_api(
-    state: State<'_, AppState>,
-    preset_id: String,
-) -> Result<PresetApiTestResult, AppError> {
-    let preset = load_preset(&state, &preset_id)?;
-    let current_user = prepare_authenticated_client(&state).await?;
-
-    let group = state.vrchat_api.get_group_summary(&preset.group_id).await?;
-    // 件数も1GETで取る。旧group instancesは使わない。
-    let instances = state
-        .vrchat_api
-        .get_group_instances_for_group(&current_user.id, &preset.group_id)
-        .await?;
-    let window = resolve_monitor_window(&preset.schedule, Utc::now()).ok_or_else(|| {
-        AppError::InvalidInput(
-            "単発イベントの開始時刻を過ぎています。新しい日時で作り直してください。".to_string(),
-        )
-    })?;
-    let estimate = state.vrchat_api.estimate_api_budget(
-        window.event_start,
-        window.monitor_start,
-        window.monitor_end,
-    );
-
-    Ok(PresetApiTestResult {
-        group_name: group.name,
-        instance_count: instances.instances.len(),
-        estimated_requests: estimate.estimated_requests,
-        should_warn: estimate.should_warn,
-    })
-}
-
-#[tauri::command]
-pub async fn test_group_info(
-    state: State<'_, AppState>,
-    preset_id: String,
+pub(crate) async fn test_group_info_inner(
+    state: &AppState,
+    preset_id: &str,
 ) -> Result<GroupInfoTestResult, AppError> {
-    let preset = load_preset(&state, &preset_id)?;
-    prepare_authenticated_client(&state).await?;
+    require_debug_mode(state)?;
+    let preset = load_preset(state, preset_id)?;
+    prepare_authenticated_client(state).await?;
 
     let group = state.vrchat_api.get_group_summary(&preset.group_id).await?;
 
@@ -268,12 +239,20 @@ pub async fn test_group_info(
 }
 
 #[tauri::command]
-pub async fn test_instance_check(
+pub async fn test_group_info(
     state: State<'_, AppState>,
     preset_id: String,
+) -> Result<GroupInfoTestResult, AppError> {
+    test_group_info_inner(&state, &preset_id).await
+}
+
+pub(crate) async fn test_instance_check_inner(
+    state: &AppState,
+    preset_id: &str,
 ) -> Result<InstanceCheckTestResult, AppError> {
-    let preset = load_preset(&state, &preset_id)?;
-    let current_user = prepare_authenticated_client(&state).await?;
+    require_debug_mode(state)?;
+    let preset = load_preset(state, preset_id)?;
+    let current_user = prepare_authenticated_client(state).await?;
 
     let group = state.vrchat_api.get_group_summary(&preset.group_id).await?;
     // group-specific 1GET。旧2GET突合はしない。
@@ -308,7 +287,7 @@ pub async fn test_instance_check(
         target_location: target.as_ref().map(|candidate| candidate.location.clone()),
         target_display_name: target
             .as_ref()
-            .and_then(|candidate| candidate.display_name.clone()),
+            .and_then(|candidate| candidate.display_name.as_display_str().map(str::to_string)),
         can_dispatch: target.is_some(),
         selection_status: selection.status_key().to_string(),
         message: selection.message(),
@@ -317,15 +296,23 @@ pub async fn test_instance_check(
 }
 
 #[tauri::command]
-pub async fn run_preset_api_action(
+pub async fn test_instance_check(
     state: State<'_, AppState>,
     preset_id: String,
+) -> Result<InstanceCheckTestResult, AppError> {
+    test_instance_check_inner(&state, &preset_id).await
+}
+
+pub(crate) async fn run_preset_api_action_inner(
+    state: &AppState,
+    preset_id: &str,
     action: String,
 ) -> Result<ApiActionTestResult, AppError> {
+    require_debug_mode(state)?;
     // R2境界: 認証準備→手動副作用まで保持し、logoutとの競合を遮断する。
     let _auth_guard = state.auth_lifecycle.lock().await;
-    let preset = load_preset(&state, &preset_id)?;
-    let current_user = prepare_authenticated_client(&state).await?;
+    let preset = load_preset(state, preset_id)?;
+    let current_user = prepare_authenticated_client(state).await?;
 
     // 起動可否の判定は `join_service` の共通送出処理に集約（監視と同一）。プロトコル未登録は即エラー。
     if action == "selfInvite" && !crate::services::JoinService::check_vrchat_process() {
@@ -363,7 +350,7 @@ pub async fn run_preset_api_action(
             Ok(ApiActionTestResult {
                 action,
                 target_location: candidate.location.clone(),
-                target_display_name: candidate.display_name.clone(),
+                target_display_name: candidate.display_name.as_display_str().map(str::to_string),
                 message: format!(
                     "vrchat:// 起動リンクを送信しました。VRChat側で遷移を確認してください（確認期限の目安は{}秒です）。",
                     CONFIRM_TIMEOUT_SECS
@@ -379,7 +366,7 @@ pub async fn run_preset_api_action(
             Ok(ApiActionTestResult {
                 action,
                 target_location: candidate.location.clone(),
-                target_display_name: candidate.display_name.clone(),
+                target_display_name: candidate.display_name.as_display_str().map(str::to_string),
                 message: "セルフ招待を送信しました。VRChat内の通知を確認してください。自動での招待送信は行いません（手動の救済操作です）。"
                     .to_string(),
             })
@@ -390,9 +377,18 @@ pub async fn run_preset_api_action(
     }
 }
 
+#[tauri::command]
+pub async fn run_preset_api_action(
+    state: State<'_, AppState>,
+    preset_id: String,
+    action: String,
+) -> Result<ApiActionTestResult, AppError> {
+    run_preset_api_action_inner(&state, &preset_id, action).await
+}
+
 /// 現在の実行に対する候補選択。スナップショットの `generation` と `location` を渡す。
 /// 世代一致・候補現存・参加/キュー待ち可否を再検証し、実行内に固定する。
-/// `preferred` への自動保存はしない。`lib.rs` への登録は統合時に行う。
+/// `preferred` への自動保存はしない。
 #[tauri::command]
 pub async fn select_monitor_candidate(
     state: State<'_, AppState>,
@@ -405,18 +401,46 @@ pub async fn select_monitor_candidate(
         .await
 }
 
-/// 秘密情報を含まない診断の書き出し。候補件数・容量・キュー・`calendarEntryId` のみ返す。
-/// `userId` / `cookie` / `Authorization` / `nonce` は含めない。禁止リストの検出で失敗させる。
-/// `lib.rs` への登録は統合時に行う。
-#[tauri::command]
-pub async fn export_monitor_diagnostics(
-    state: State<'_, AppState>,
-    preset_id: String,
-) -> Result<serde_json::Value, AppError> {
-    let preset = load_preset(&state, &preset_id)?;
-    let current_user = prepare_authenticated_client(&state).await?;
-    state
-        .vrchat_api
-        .probe_secret_free_diagnostic(&current_user.id, &preset.group_id)
-        .await
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn debug_commands_reject_when_debug_mode_is_disabled() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = AppState::new_with_base_dir(dir.path()).expect("state");
+
+        assert!(matches!(
+            test_group_info_inner(&state, "missing").await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            test_instance_check_inner(&state, "missing").await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            run_preset_api_action_inner(&state, "missing", "launch".to_string()).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        state
+            .config_store
+            .update_config(|config| config.debug_mode = true)
+            .expect("enable debug mode");
+
+        // debug_mode=true なら権限チェックを通過し、後段のプリセット検索へ進む。
+        assert!(matches!(
+            test_group_info_inner(&state, "missing").await,
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            test_instance_check_inner(&state, "missing").await,
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            run_preset_api_action_inner(&state, "missing", "launch".to_string()).await,
+            Err(AppError::NotFound(_))
+        ));
+    }
 }

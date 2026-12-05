@@ -129,17 +129,14 @@ pub fn run() {
             commands::presets::lookup_group_summary,
             commands::presets::get_group_calendar_events,
             commands::system::check_preflight,
-            commands::system::get_portable_paths_info,
             commands::monitor::get_monitor_status,
             commands::monitor::start_monitoring,
             commands::monitor::stop_monitoring,
             commands::monitor::get_api_budget_estimate,
-            commands::monitor::test_preset_api,
             commands::monitor::test_group_info,
             commands::monitor::test_instance_check,
             commands::monitor::run_preset_api_action,
             commands::monitor::select_monitor_candidate,
-            commands::monitor::export_monitor_diagnostics,
             commands::logs::get_recent_logs,
         ])
         .run(tauri::generate_context!())
