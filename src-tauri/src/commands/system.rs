@@ -69,20 +69,3 @@ pub async fn check_preflight(state: State<'_, AppState>) -> Result<PreflightResu
         blockers,
     })
 }
-
-#[tauri::command]
-pub async fn get_portable_paths_info(
-    state: State<'_, AppState>,
-) -> Result<serde_json::Value, AppError> {
-    let data_dir = state.storage_paths.data_dir();
-    let cache_dir = state.storage_paths.cache_dir();
-    let logs_dir = state.storage_paths.logs_dir();
-
-    Ok(serde_json::json!({
-        "dataDir": data_dir.to_string_lossy(),
-        "cacheDir": cache_dir.to_string_lossy(),
-        "logsDir": logs_dir.to_string_lossy(),
-        "sessionFile": state.storage_paths.session_file().to_string_lossy(),
-        "presetsFile": state.storage_paths.presets_file().to_string_lossy(),
-    }))
-}

@@ -9,6 +9,18 @@ use windows::Win32::Security::Cryptography::{
 #[cfg(target_os = "windows")]
 use zeroize::Zeroize;
 
+/// 他アプリの DPAPI 暗号文とのドメイン分離用エントロピー（同一 Windows ユーザー内の他プロセスからの秘匿目的ではない）。
+#[cfg(target_os = "windows")]
+const DPAPI_ENTROPY: &[u8] = b"oncue-vrchat-session-v1";
+
+#[cfg(target_os = "windows")]
+fn dpapi_entropy_blob() -> CRYPT_INTEGER_BLOB {
+    CRYPT_INTEGER_BLOB {
+        cbData: DPAPI_ENTROPY.len() as u32,
+        pbData: DPAPI_ENTROPY.as_ptr() as *mut u8,
+    }
+}
+
 #[cfg(target_os = "windows")]
 struct DpapiBlobGuard {
     blob: CRYPT_INTEGER_BLOB,
@@ -105,16 +117,17 @@ impl SessionCrypto {
                 pbData: plaintext.as_ptr() as *mut u8,
             };
 
+            let entropy_blob = dpapi_entropy_blob();
             let mut out_guard = DpapiBlobGuard::new(false);
 
             // SAFETY: CryptProtectDataはWindows DPAPIの標準API。
             // 出力バッファはDpapiBlobGuardにより全経路でLocalFreeされる。
-            // 既存セッションとの復号互換性維持のためoptional entropyは使用しない。
+            // 他アプリDPAPIとのドメイン分離のためアプリ固有エントロピーを付与する。
             unsafe {
                 let result = CryptProtectData(
                     &data_blob_in,
                     None,
-                    None,
+                    Some(&entropy_blob as *const CRYPT_INTEGER_BLOB),
                     None,
                     None,
                     CRYPTPROTECT_UI_FORBIDDEN,
@@ -150,16 +163,17 @@ impl SessionCrypto {
                 pbData: ciphertext.as_ptr() as *mut u8,
             };
 
+            let entropy_blob = dpapi_entropy_blob();
             let mut out_guard = DpapiBlobGuard::new(true);
 
             // SAFETY: CryptUnprotectDataはWindows DPAPIの標準API。
             // 出力平文バッファはDpapiBlobGuardによりzeroize後にLocalFreeされる。
-            // 既存セッションとの互換性維持のためoptional entropyは使用しない。
+            // 暗号化時と同一のドメイン分離用エントロピーを指定する。
             unsafe {
                 let result = CryptUnprotectData(
                     &data_blob_in,
                     None,
-                    None,
+                    Some(&entropy_blob as *const CRYPT_INTEGER_BLOB),
                     None,
                     None,
                     CRYPTPROTECT_UI_FORBIDDEN,
@@ -202,6 +216,34 @@ mod tests {
 
         let decrypted = crypto.decrypt(&encrypted).unwrap();
         assert_eq!(decrypted, plaintext.to_vec());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_decrypt_rejects_ciphertext_without_domain_entropy() {
+        let plaintext = b"legacy-or-other-app-secret";
+        let data_blob_in = CRYPT_INTEGER_BLOB {
+            cbData: plaintext.len() as u32,
+            pbData: plaintext.as_ptr() as *mut u8,
+        };
+        let mut raw_out = DpapiBlobGuard::new(false);
+        // SAFETY: テスト用にエントロピー無しの DPAPI 暗号文を生成し、ドメイン分離を検証する。
+        unsafe {
+            CryptProtectData(
+                &data_blob_in,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut raw_out.blob,
+            )
+            .expect("raw DPAPI protect");
+        }
+
+        let crypto = SessionCrypto::new();
+        let result = crypto.decrypt(raw_out.as_slice());
+        assert!(matches!(result, Err(CryptoError::DecryptionFailed)));
     }
 
     // test_unicode_data は通常 round-trip と別経路を通らないため削除。APIはbyte slice。

@@ -8,11 +8,82 @@ pub const APP_USER_AGENT: &str = concat!(
     env!("CARGO_PKG_REPOSITORY"),
     ")"
 );
-use reqwest::{cookie::Jar, header::HeaderMap, Client, ClientBuilder};
+use reqwest::{cookie::Jar, header::HeaderMap, Client, ClientBuilder, Url};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+
+pub const VRCHAT_API_BASE_URL: &str = "https://api.vrchat.cloud/api/1";
+pub const VRCHAT_API_HOST: &str = "api.vrchat.cloud";
+const MAX_REDIRECTS: usize = 5;
+
+pub(crate) fn is_allowed_redirect_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case(VRCHAT_API_HOST))
+        && url.port_or_known_default() == Some(443)
+}
+
+pub(crate) fn vrchat_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            return attempt.stop();
+        }
+        if is_allowed_redirect_url(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+pub(crate) fn build_reqwest_client(cookie_jar: Arc<Jar>) -> Result<Client, reqwest::Error> {
+    ClientBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .cookie_provider(cookie_jar)
+        .user_agent(APP_USER_AGENT)
+        .https_only(true)
+        .redirect(vrchat_redirect_policy())
+        .build()
+}
+
+#[cfg(test)]
+pub(crate) fn build_test_reqwest_client(cookie_jar: Arc<Jar>) -> Result<Client, reqwest::Error> {
+    ClientBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .cookie_provider(cookie_jar)
+        .user_agent(APP_USER_AGENT)
+        .redirect(vrchat_redirect_policy())
+        .build()
+}
+
+/// 自前注入する認証 Cookie 値の検証。属性注入やヘッダ分割を防ぐ。
+pub(crate) fn validate_cookie_value(value: &str) -> Result<&str, AppError> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| matches!(c, ';' | '\r' | '\n') || c.is_whitespace() || c.is_control())
+    {
+        return Err(AppError::InvalidInput(
+            "認証Cookieの形式が正しくありません。".to_string(),
+        ));
+    }
+    Ok(value)
+}
+
+/// HostOnly・Secure 属性付きで `auth` Cookie を注入する（Domain 属性は付与しない）。
+pub(crate) fn add_host_only_secure_auth_cookie(
+    jar: &Jar,
+    url: &Url,
+    cookie_value: &str,
+) -> Result<(), AppError> {
+    let valid = validate_cookie_value(cookie_value)?;
+    let cookie = format!("auth={}; Path=/; Secure", valid);
+    jar.add_cookie_str(&cookie, url);
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum HttpError {
@@ -131,7 +202,7 @@ fn map_status(status: u16, headers: &HeaderMap, body: Option<&str>) -> Result<()
                 .unwrap_or_else(|| "Forbidden".to_string()),
         )),
         404 => Err(HttpError::NotFound),
-        code if code >= 400 => Err(HttpError::ServerError(code)),
+        code if code >= 300 => Err(HttpError::ServerError(code)),
         _ => Ok(()),
     }
 }
@@ -147,23 +218,19 @@ pub struct HttpClient {
 
 impl HttpClient {
     pub fn new() -> Result<Self, HttpError> {
-        Self::with_base_url_inner("https://api.vrchat.cloud/api/1".to_string())
+        let cookie_jar = Arc::new(Jar::default());
+        let client = build_reqwest_client(cookie_jar.clone())?;
+        Ok(Self {
+            client,
+            base_url: VRCHAT_API_BASE_URL.to_string(),
+            cookie_jar,
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn with_base_url(base_url: String) -> Result<Self, HttpError> {
-        Self::with_base_url_inner(base_url)
-    }
-
-    fn with_base_url_inner(base_url: String) -> Result<Self, HttpError> {
         let cookie_jar = Arc::new(Jar::default());
-
-        let client = ClientBuilder::new()
-            .timeout(Duration::from_secs(30))
-            .cookie_provider(cookie_jar.clone())
-            .user_agent(APP_USER_AGENT)
-            .build()?;
-
+        let client = Self::build_client_for_base_url(&base_url, cookie_jar.clone())?;
         Ok(Self {
             client,
             base_url,
@@ -171,19 +238,45 @@ impl HttpClient {
         })
     }
 
-    /// メモリ認証を正本とし、保存Cookieの再投入は行わない。
-    /// 呼び出し側(SDK認証クライアント由来のCookie伝搬)が直列化する。
-    pub fn with_auth_cookie(&self, cookie_value: &str) {
-        let url = self.base_url.parse().unwrap();
-        let cookie = format!("auth={}; Domain=api.vrchat.cloud; Path=/", cookie_value);
-        self.cookie_jar.add_cookie_str(&cookie, &url);
+    fn build_client_for_base_url(
+        base_url: &str,
+        cookie_jar: Arc<Jar>,
+    ) -> Result<Client, reqwest::Error> {
+        #[cfg(test)]
+        if base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") {
+            return build_test_reqwest_client(cookie_jar);
+        }
+        let _ = base_url;
+        build_reqwest_client(cookie_jar)
     }
 
-    pub fn clear_auth(&self) {
-        let url = self.base_url.parse().unwrap();
-        let cookie =
-            "auth=; Domain=api.vrchat.cloud; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
-        self.cookie_jar.add_cookie_str(cookie, &url);
+    /// メモリ認証を正本とし、保存Cookieの再投入は行わない。
+    /// 呼び出し側(SDK認証クライアント由来のCookie伝搬)が直列化する。
+    pub fn with_auth_cookie(&self, cookie_value: &str) -> Result<(), AppError> {
+        let url: Url = self
+            .base_url
+            .parse()
+            .map_err(|_| AppError::InvalidInput("APIのURLが不正です。".to_string()))?;
+        add_host_only_secure_auth_cookie(&self.cookie_jar, &url, cookie_value)
+    }
+
+    /// CookieJar と reqwest::Client を再構築し、全 Cookie を消去する。
+    pub fn clear_auth(&mut self) {
+        let new_jar = Arc::new(Jar::default());
+        match Self::build_client_for_base_url(&self.base_url, new_jar.clone()) {
+            Ok(new_client) => {
+                self.cookie_jar = new_jar;
+                self.client = new_client;
+            }
+            Err(_) => {
+                if let Ok(url) = self.base_url.parse() {
+                    self.cookie_jar.add_cookie_str(
+                        "auth=; Path=/; Secure; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+                        &url,
+                    );
+                }
+            }
+        }
     }
 
     pub async fn get<T: for<'de> Deserialize<'de>>(&self, endpoint: &str) -> Result<T, HttpError> {
@@ -194,7 +287,7 @@ impl HttpClient {
         let headers = response.headers().clone();
         let body = response.bytes().await?;
 
-        if status >= 400 {
+        if status >= 300 {
             let error_body = String::from_utf8_lossy(&body);
             map_status(status, &headers, Some(&error_body))?;
         }
@@ -215,7 +308,7 @@ impl HttpClient {
         let headers = response.headers().clone();
         let body = response.bytes().await?;
 
-        if status >= 400 {
+        if status >= 300 {
             let error_body = String::from_utf8_lossy(&body);
             map_status(status, &headers, Some(&error_body))?;
         }
@@ -378,5 +471,141 @@ mod tests {
 
         assert_eq!(parsed.display_name, "Test User");
         assert!(parsed.two_factor_auth_enabled);
+    }
+
+    #[test]
+    fn redirect_url_allowlist_permits_only_https_vrchat_api_host() {
+        let cases = [
+            ("https://api.vrchat.cloud/api/1/auth/user", true),
+            ("https://API.VRCHAT.CLOUD/api/1/users", true),
+            ("http://api.vrchat.cloud/api/1/auth/user", false),
+            ("https://sub.api.vrchat.cloud/api/1/auth/user", false),
+            ("https://api.vrchat.cloud.evil.example/api/1", false),
+            ("https://example.com/api/1", false),
+            ("https://api.vrchat.cloud:8443/api/1", false),
+        ];
+        for (raw, expected) in cases {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(is_allowed_redirect_url(&url), expected, "url={raw}");
+        }
+    }
+
+    #[test]
+    fn auth_cookie_injection_is_host_only_secure_and_rejects_invalid_chars() {
+        use reqwest::cookie::CookieStore;
+
+        let client = HttpClient::new().unwrap();
+        for bad in [
+            "",
+            "abc; Path=/evil",
+            "abc\r\nX-Injected: 1",
+            "abc\ndef",
+            "abc def",
+            "abc\tdef",
+        ] {
+            assert!(
+                matches!(client.with_auth_cookie(bad), Err(AppError::InvalidInput(_))),
+                "bad={bad:?}"
+            );
+        }
+
+        client.with_auth_cookie("authcookie_valid_123").unwrap();
+        let api_https = Url::parse("https://api.vrchat.cloud/api/1").unwrap();
+        let api_http = Url::parse("http://api.vrchat.cloud/api/1").unwrap();
+        let subdomain_https = Url::parse("https://sub.api.vrchat.cloud/api/1").unwrap();
+
+        let sent = client
+            .cookie_jar
+            .cookies(&api_https)
+            .expect("must send over https to api.vrchat.cloud");
+        assert_eq!(sent.to_str().unwrap(), "auth=authcookie_valid_123");
+        assert!(
+            client.cookie_jar.cookies(&api_http).is_none(),
+            "Secure cookie must not be sent over http"
+        );
+        assert!(
+            client.cookie_jar.cookies(&subdomain_https).is_none(),
+            "HostOnly cookie must not be sent to subdomains"
+        );
+    }
+
+    #[test]
+    fn clear_auth_rebuilds_jar_and_removes_all_cookies() {
+        use reqwest::cookie::CookieStore;
+
+        let mut client = HttpClient::new().unwrap();
+        let api_https = Url::parse("https://api.vrchat.cloud/api/1").unwrap();
+        client.with_auth_cookie("auth_val").unwrap();
+        client
+            .cookie_jar
+            .add_cookie_str("twoFactorAuth=device_token; Path=/; Secure", &api_https);
+        let old_jar = client.cookie_jar.clone();
+        assert!(client.cookie_jar.cookies(&api_https).is_some());
+
+        client.clear_auth();
+        assert!(!Arc::ptr_eq(&old_jar, &client.cookie_jar));
+        assert!(client.cookie_jar.cookies(&api_https).is_none());
+    }
+
+    #[tokio::test]
+    async fn production_client_rejects_plain_http() {
+        let jar = Arc::new(Jar::default());
+        let client = build_reqwest_client(jar).unwrap();
+        let err = client
+            .get("http://127.0.0.1:1/should-not-connect")
+            .send()
+            .await
+            .expect_err("https_only must reject http:// URL");
+        assert!(err.is_builder() || err.to_string().contains("HTTPS"));
+    }
+
+    #[tokio::test]
+    async fn redirect_to_disallowed_host_is_stopped() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let server_target_hits = target_hits.clone();
+        let redirect_target = format!("http://{}/leaked", addr);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let first_line = req.lines().next().unwrap_or("");
+                let response = if first_line.contains("/leaked") {
+                    server_target_hits.fetch_add(1, Ordering::SeqCst);
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        redirect_target
+                    )
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = HttpClient::with_base_url(format!("http://{}", addr)).unwrap();
+        let result: Result<serde_json::Value, HttpError> = client.get("/start").await;
+        assert!(matches!(result, Err(HttpError::ServerError(302))));
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        server.abort();
     }
 }

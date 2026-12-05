@@ -6,7 +6,7 @@ use unicode_normalization::UnicodeNormalization;
 /// 名前照合用の正規化。NFKCで全角・半角などの表記ゆれを吸収してから小文字化する。
 /// 例: 全角の１と半角の1、半角カナと全角カナは同じものとして扱う。
 fn normalize_name_for_match(value: &str) -> String {
-    value.nfkc().collect::<String>().to_lowercase()
+    value.trim().nfkc().collect::<String>().to_lowercase()
 }
 
 /// 画面へそのまま出すエラー。表示文は各variantの文字列だけで、英語の接頭辞や
@@ -303,14 +303,86 @@ pub enum WebsocketConnectionState {
     Error,
 }
 
+/// 候補の表示名と出所。
+/// インスタンス本来の displayName と world_name フォールバックを型で分離し、
+/// 詳細取得の未完了・完了済み無名も状態として区別する。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CandidateDisplayName {
+    #[default]
+    LookupPending,
+    Instance(String),
+    WorldFallback(String),
+    ResolvedUnnamed,
+}
+
+impl CandidateDisplayName {
+    pub fn from_instance_name(name: Option<String>) -> Self {
+        match name.filter(|s| !s.trim().is_empty()) {
+            Some(name) => Self::Instance(name),
+            None => Self::LookupPending,
+        }
+    }
+
+    pub fn resolve_lookup(probed: Option<String>, world_name: Option<&str>) -> Self {
+        if let Some(name) = probed.filter(|s| !s.trim().is_empty()) {
+            Self::Instance(name)
+        } else if let Some(world) = world_name.filter(|s| !s.trim().is_empty()) {
+            Self::WorldFallback(world.to_string())
+        } else {
+            Self::ResolvedUnnamed
+        }
+    }
+
+    pub fn as_display_str(&self) -> Option<&str> {
+        match self {
+            Self::Instance(name) | Self::WorldFallback(name) => Some(name.as_str()),
+            Self::LookupPending | Self::ResolvedUnnamed => None,
+        }
+    }
+
+    pub fn as_instance_name(&self) -> Option<&str> {
+        match self {
+            Self::Instance(name) => Some(name.as_str()),
+            Self::LookupPending | Self::WorldFallback(_) | Self::ResolvedUnnamed => None,
+        }
+    }
+
+    pub fn is_instance_name(&self) -> bool {
+        matches!(self, Self::Instance(_))
+    }
+
+    pub fn is_lookup_pending(&self) -> bool {
+        matches!(self, Self::LookupPending)
+    }
+}
+
+impl Serialize for CandidateDisplayName {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.as_display_str().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CandidateDisplayName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<String>::deserialize(deserializer)?;
+        Ok(Self::from_instance_name(value))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
     pub location: String,
     pub instance_id: String,
     pub world_id: String,
-    pub display_name: Option<String>,
-    /// ワールド名。会場名が詳細から取り直しても空のときだけ、名前の照合に使う。
+    pub display_name: CandidateDisplayName,
+    /// ワールド名。詳細確認後もインスタンス名が空の場合に手動選択の表示用フォールバックとして使う。
     #[serde(default)]
     pub world_name: Option<String>,
     pub member_count: i32,
@@ -352,11 +424,32 @@ impl Candidate {
         self.is_full == Some(true) || self.has_capacity_for_you == Some(false)
     }
 
+    /// 実 displayName の正規化完全一致のみ自動参加対象として一致とみなす。
     pub fn matches_preferred_name(&self, preferred: &str) -> bool {
-        if let Some(display_name) = &self.display_name {
-            normalize_name_for_match(display_name).contains(&normalize_name_for_match(preferred))
-        } else {
-            false
+        let target = normalize_name_for_match(preferred);
+        if target.is_empty() {
+            return false;
+        }
+        self.display_name
+            .as_instance_name()
+            .is_some_and(|display_name| normalize_name_for_match(display_name) == target)
+    }
+
+    /// 部分一致または world_name フォールバック一致。自動参加せず手動選択へ回す判定に使う。
+    pub fn matches_preferred_for_manual_selection(&self, preferred: &str) -> bool {
+        let target = normalize_name_for_match(preferred);
+        if target.is_empty() {
+            return false;
+        }
+        match &self.display_name {
+            CandidateDisplayName::Instance(display_name) => {
+                let normalized = normalize_name_for_match(display_name);
+                normalized != target && normalized.contains(&target)
+            }
+            CandidateDisplayName::WorldFallback(world_name) => {
+                normalize_name_for_match(world_name).contains(&target)
+            }
+            CandidateDisplayName::LookupPending | CandidateDisplayName::ResolvedUnnamed => false,
         }
     }
 }
@@ -398,8 +491,8 @@ impl CandidateSelection {
                 "参加対象: {}",
                 candidate
                     .display_name
-                    .clone()
-                    .unwrap_or(candidate.location.clone())
+                    .as_display_str()
+                    .unwrap_or(&candidate.location)
             ),
             CandidateSelection::Waiting(msg)
             | CandidateSelection::Ambiguous(msg)
@@ -425,37 +518,64 @@ pub fn select_candidate(
         );
     }
 
-    if let Some(name) = preferred {
-        if candidates.iter().all(|c| c.display_name.is_none()) {
+    if let Some(name) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if candidates
+            .iter()
+            .any(|c| c.display_name.is_lookup_pending())
+        {
             return CandidateSelection::Unverifiable(
-                "インスタンス名を取得できないため、名前条件を確認できません。名前条件を外すか、時間を置いて再試行してください。"
+                "インスタンス名を取得中の候補があるため、名前条件を確認できません。次の確認まで待機します。"
                     .to_string(),
             );
         }
-        let matched: Vec<&Candidate> = candidates
+        let exact_matches: Vec<&Candidate> = candidates
             .iter()
             .filter(|c| c.matches_preferred_name(name))
             .collect();
-        match matched.len() {
-            0 => CandidateSelection::Waiting(format!(
-                "「{}」に一致するインスタンスがありません。監視を継続します。",
-                name
-            )),
+        match exact_matches.len() {
+            0 => {
+                let manual_matches: Vec<&Candidate> = candidates
+                    .iter()
+                    .filter(|c| c.matches_preferred_for_manual_selection(name))
+                    .collect();
+                if manual_matches.is_empty() {
+                    CandidateSelection::Waiting(format!(
+                        "「{}」に一致するインスタンスがありません。監視を継続します。",
+                        name
+                    ))
+                } else if manual_matches.iter().any(|c| c.is_actionable()) {
+                    CandidateSelection::Ambiguous(format!(
+                        "「{}」に完全一致するインスタンス名がなく、部分一致またはワールド名一致の候補が{}件あります。手動で会場を選択してください。",
+                        name,
+                        manual_matches.len()
+                    ))
+                } else {
+                    CandidateSelection::Waiting(format!(
+                        "「{}」に近い候補は現在参加できないため待機します。",
+                        name
+                    ))
+                }
+            }
             1 => {
-                let candidate = matched[0].clone();
+                let candidate = exact_matches[0].clone();
                 if candidate.is_actionable() {
                     CandidateSelection::Target(candidate)
                 } else {
+                    let label = candidate
+                        .display_name
+                        .as_display_str()
+                        .unwrap_or(&candidate.location)
+                        .to_string();
                     CandidateSelection::Waiting(format!(
                         "「{}」は現在参加できないため待機します。",
-                        candidate.display_name.unwrap_or(candidate.location)
+                        label
                     ))
                 }
             }
             _ => CandidateSelection::Ambiguous(format!(
-                "「{}」に一致する候補が{}件あるため自動参加しません。名前条件を絞ってください。",
+                "「{}」に一致する候補が{}件あるため自動参加しません。手動で会場を選択してください。",
                 name,
-                matched.len()
+                exact_matches.len()
             )),
         }
     } else {
@@ -487,6 +607,26 @@ mod tests {
             location: "test".to_string(),
             instance_id: "test~id".to_string(),
             world_id: "wrld_123".to_string(),
+            display_name: CandidateDisplayName::from_instance_name(display_name),
+            world_name: None,
+            member_count: 10,
+            has_capacity_for_you: has_capacity,
+            is_full,
+            queue_enabled: None,
+            queue_size: None,
+            calendar_entry_id: None,
+        }
+    }
+
+    fn create_named_candidate(
+        display_name: CandidateDisplayName,
+        has_capacity: Option<bool>,
+        is_full: Option<bool>,
+    ) -> Candidate {
+        Candidate {
+            location: "test".to_string(),
+            instance_id: "test~id".to_string(),
+            world_id: "wrld_123".to_string(),
             display_name,
             world_name: None,
             member_count: 10,
@@ -503,7 +643,7 @@ mod tests {
             location: location.to_string(),
             instance_id: format!("{}~id", location),
             world_id: "wrld_123".to_string(),
-            display_name: Some(location.to_string()),
+            display_name: CandidateDisplayName::Instance(location.to_string()),
             world_name: None,
             member_count: 10,
             has_capacity_for_you: Some(true),
@@ -516,23 +656,71 @@ mod tests {
 
     #[test]
     fn test_matches_preferred_name_table() {
-        let cases: Vec<(Option<&str>, &str, bool)> = vec![
-            (Some("Main Event"), "main", true),
-            (Some("Japanese Event"), "JAPANESE", true),
-            (Some("Night Session"), "day", false),
-            (None, "test", false),
-            (Some("Event_第1インスタンス"), "第1", true),
-            (Some("Event_第１インスタンス"), "第1", true),
-            (Some("Event_第1インスタンス"), "第１", true),
-            (Some("Ｍａｉｎ Event"), "main", true),
-            (Some("ホロライブ"), "ﾎﾛﾗｲﾌﾞ", true),
+        let cases: Vec<(CandidateDisplayName, &str, bool, bool)> = vec![
+            (
+                CandidateDisplayName::Instance("Main Event".to_string()),
+                "main event",
+                true,
+                false,
+            ),
+            (
+                CandidateDisplayName::Instance("Main Event".to_string()),
+                "main",
+                false,
+                true,
+            ),
+            (
+                CandidateDisplayName::Instance("Night Session".to_string()),
+                "day",
+                false,
+                false,
+            ),
+            (CandidateDisplayName::LookupPending, "test", false, false),
+            (CandidateDisplayName::ResolvedUnnamed, "test", false, false),
+            (
+                CandidateDisplayName::Instance("Event_第１インスタンス".to_string()),
+                "event_第1インスタンス",
+                true,
+                false,
+            ),
+            (
+                CandidateDisplayName::Instance("Ｍａｉｎ".to_string()),
+                "main",
+                true,
+                false,
+            ),
+            (
+                CandidateDisplayName::Instance("ホロライブ".to_string()),
+                "ﾎﾛﾗｲﾌﾞ",
+                true,
+                false,
+            ),
+            (
+                CandidateDisplayName::WorldFallback("Main Event".to_string()),
+                "main event",
+                false,
+                true,
+            ),
+            (
+                CandidateDisplayName::WorldFallback("Main Event Hall".to_string()),
+                "main event",
+                false,
+                true,
+            ),
         ];
-        for (display_name, preferred, expected) in cases {
-            let candidate = create_test_candidate(display_name.map(str::to_string), None, None);
+        for (display_name, preferred, expected_exact, expected_manual) in cases {
+            let candidate = create_named_candidate(display_name.clone(), None, None);
             assert_eq!(
                 candidate.matches_preferred_name(preferred),
-                expected,
-                "display={:?} preferred={:?}",
+                expected_exact,
+                "exact display={:?} preferred={:?}",
+                display_name,
+                preferred
+            );
+            assert_eq!(
+                candidate.matches_preferred_for_manual_selection(preferred),
+                expected_manual,
+                "manual display={:?} preferred={:?}",
                 display_name,
                 preferred
             );
@@ -579,7 +767,22 @@ mod tests {
         let cases: Vec<(Vec<Candidate>, &'static str, &'static str)> = vec![
             (vec![full_main()], "main", "waiting"),
             (
+                vec![joinable_main("Main"), joinable_main("Main")],
+                "main",
+                "ambiguous",
+            ),
+            (
                 vec![joinable_main("Main A"), joinable_main("Main B")],
+                "main",
+                "ambiguous",
+            ),
+            (vec![joinable_main("Main Event")], "main", "ambiguous"),
+            (
+                vec![create_named_candidate(
+                    CandidateDisplayName::WorldFallback("Main".to_string()),
+                    Some(true),
+                    Some(false),
+                )],
                 "main",
                 "ambiguous",
             ),
@@ -587,6 +790,39 @@ mod tests {
                 vec![create_test_candidate(None, Some(true), Some(false))],
                 "main",
                 "unverifiable",
+            ),
+            (
+                vec![
+                    joinable_main("Main"),
+                    create_named_candidate(
+                        CandidateDisplayName::LookupPending,
+                        Some(true),
+                        Some(false),
+                    ),
+                ],
+                "main",
+                "unverifiable",
+            ),
+            (
+                vec![
+                    joinable_main("Main"),
+                    create_named_candidate(
+                        CandidateDisplayName::ResolvedUnnamed,
+                        Some(true),
+                        Some(false),
+                    ),
+                ],
+                "main",
+                "ready",
+            ),
+            (
+                vec![create_named_candidate(
+                    CandidateDisplayName::ResolvedUnnamed,
+                    Some(true),
+                    Some(false),
+                )],
+                "main",
+                "waiting",
             ),
         ];
         for (candidates, preferred, expected) in cases {
