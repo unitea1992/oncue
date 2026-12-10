@@ -27,6 +27,14 @@ pub const TWO_FACTOR_TOTP: &str = "totp";
 const INVALID_TWO_FACTOR_CODE: &str =
     "認証コードが正しくないか、有効期限が切れています。\n新しいコードを入力してください。";
 pub const TWO_FACTOR_EMAIL_OTP: &str = "emailOtp";
+/// Basic認証（ログイン入力）の401の表示文。Cookie認証の401は `AppError::SessionExpired`。
+const INVALID_CREDENTIALS: &str = "ユーザー名またはパスワードが正しくありません。";
+const POST_VERIFY_USER_FETCH_FAILED: &str =
+    "二要素認証の確認後にユーザー情報を取得できませんでした。もう一度ログインしてください。";
+
+fn is_unauthorized<T>(e: &vrchatapi::apis::Error<T>) -> bool {
+    matches!(e, vrchatapi::apis::Error::ResponseError(resp) if resp.status.as_u16() == 401)
+}
 
 /// method名を正規化する。SDKの"otp"はTOTP扱い。未知はNoneで対応不可を明示する。
 pub fn normalize_two_factor_method(raw: &str) -> Option<&'static str> {
@@ -263,7 +271,8 @@ impl SdkAuthClient {
         self.convert_sdk_error(e)
     }
 
-    /// SDKエラーをAppErrorに変換
+    /// SDKエラーをAppErrorに変換する。401はCookie認証の失効として扱う
+    /// （Basic認証の401は `login` が先に振り分ける）。
     fn convert_sdk_error<T>(&self, e: vrchatapi::apis::Error<T>) -> AppError {
         match e {
             vrchatapi::apis::Error::ResponseError(resp) => {
@@ -272,9 +281,7 @@ impl SdkAuthClient {
                 warn!("VRChat APIエラー: status={} body={}", status, resp.content);
 
                 match status {
-                    401 => AppError::Auth(
-                        "ユーザー名またはパスワードが正しくありません。".to_string(),
-                    ),
+                    401 => AppError::SessionExpired,
                     403 => AppError::Forbidden(FORBIDDEN_MESSAGE.to_string()),
                     429 => AppError::rate_limited(None),
                     code if code >= 500 => AppError::Api(format!(
@@ -382,6 +389,9 @@ impl SdkAuthClient {
                 error!("SDKログインエラー: {:?}", e);
                 // 失敗時の保留Cookieを残さず、次の試行・放棄時の中途半端な復活を断つ。
                 self.reset_http_session_best_effort().await;
+                if is_unauthorized(&e) {
+                    return Err(AppError::Auth(INVALID_CREDENTIALS.to_string()));
+                }
                 Err(self.convert_sdk_error(e))
             }
         }
@@ -435,11 +445,10 @@ impl SdkAuthClient {
             Err(e) => {
                 self.reset_http_session_best_effort().await;
                 *self.cached_user.lock().await = None;
-                let detail = self.convert_sdk_error(e);
-                return Err(AppError::Auth(format!(
-                    "二要素認証の確認後にユーザー情報を取得できませんでした。もう一度ログインしてください。（{}）",
-                    detail
-                )));
+                return Err(AppError::Auth(match self.convert_sdk_error(e) {
+                    AppError::SessionExpired => POST_VERIFY_USER_FETCH_FAILED.to_string(),
+                    detail => format!("{}（{}）", POST_VERIFY_USER_FETCH_FAILED, detail),
+                }));
             }
         };
 
@@ -537,9 +546,9 @@ impl SdkAuthClient {
             return Ok(None);
         }
         let user = CurrentUser {
-            id: session.user_id,
+            id: session.user_id.clone(),
             username: session.username.clone(),
-            display_name: session.username,
+            display_name: session.username.clone(),
             two_factor_auth_enabled: false,
             profile_icon_url: session.profile_icon_url.clone(),
             presence: None,
@@ -550,7 +559,11 @@ impl SdkAuthClient {
 
     /// メモリCookieで/auth/userを1回解決する。Jar副作用のためauth_opで統一する。
     /// 2FA未完了の保留Cookieを確立済みセッションと誤認しないよう、auth_op→cached_user順で検証する。
-    pub async fn get_current_user_from_memory(&self) -> Result<Option<CurrentUser>, AppError> {
+    /// 401はサーバー側の失効なので、メモリ・保存・HTTP側のセッションを捨てて `SessionExpired` を返す。
+    pub async fn get_current_user_from_memory(
+        &self,
+        http_client: &Arc<Mutex<HttpClient>>,
+    ) -> Result<Option<CurrentUser>, AppError> {
         let _op = self.auth_op.lock().await;
         if self.cached_user.lock().await.is_none() || self.current_auth_cookie().is_none() {
             return Ok(None);
@@ -564,8 +577,30 @@ impl SdkAuthClient {
                 Ok(Some(current))
             }
             Ok(vrchatapi::models::CurrentUserLoginResponse::RequiresTwoFactorAuth(_)) => Ok(None),
+            Err(e) if is_unauthorized(&e) => {
+                self.discard_expired_session(http_client).await;
+                Err(AppError::SessionExpired)
+            }
             Err(e) => Err(self.convert_sdk_error(e)),
         }
+    }
+
+    /// 監視中の401など、SDKの外で失効を検出したときに呼ぶ。
+    pub async fn invalidate_expired_session(&self, http_client: &Arc<Mutex<HttpClient>>) {
+        let _op = self.auth_op.lock().await;
+        self.discard_expired_session(http_client).await;
+    }
+
+    /// 呼び出し元は `auth_op` を保持していること。監視タスクの中断で保存ファイルだけ
+    /// 残らないよう、最初のawaitより前に消す。
+    async fn discard_expired_session(&self, http_client: &Arc<Mutex<HttpClient>>) {
+        info!("サーバー側でセッションが失効したため、保存済みのログイン状態を破棄します");
+        if let Err(e) = self.session_store.clear() {
+            warn!("失効したセッションの削除に失敗: {}", e);
+        }
+        *self.cached_user.lock().await = None;
+        self.reset_http_session_best_effort().await;
+        http_client.lock().await.clear_auth();
     }
 
     /// ログアウト処理 (SDK準拠)。監視停止は呼出側(commands::auth::logout)が先に行う。
@@ -632,6 +667,31 @@ impl SdkAuthClient {
         *self.cached_user.lock().await = None;
     }
 
+    /// 確立済みセッション（Cookieとメモリ正本）を置き、保存ファイルの代わりに中身のない
+    /// ファイルを作る（DPAPIはWindows専用のため、存在だけで破棄の有無を確かめる）。
+    #[cfg(test)]
+    pub(crate) async fn set_test_established_session(&self, cookie_value: &str) {
+        let _op = self.auth_op.lock().await;
+        self.set_auth_cookie(cookie_value)
+            .expect("valid test auth cookie");
+        *self.cached_user.lock().await = Some(CurrentUser {
+            id: "usr_test".to_string(),
+            username: "test".to_string(),
+            display_name: "Test".to_string(),
+            two_factor_auth_enabled: false,
+            profile_icon_url: None,
+            presence: None,
+        });
+        let path = self.session_store.session_file();
+        std::fs::create_dir_all(path.parent().expect("session dir")).expect("create session dir");
+        std::fs::write(&path, b"placeholder").expect("write placeholder session");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_saved_session(&self) -> bool {
+        self.session_store.exists()
+    }
+
     #[cfg(test)]
     pub(crate) async fn set_test_base_path(&self, base_path: String) {
         let mut config = self.config.lock().await;
@@ -684,6 +744,57 @@ impl From<vrchatapi::models::CurrentUser> for CurrentUser {
             }),
         }
     }
+}
+
+/// 決まった応答を順に返すテスト用HTTPサーバー。要求を本文まで読み切ってから応答する。
+#[cfg(test)]
+pub(crate) async fn spawn_scripted_http_server(
+    responses: Vec<&'static str>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for response in responses {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if expected_total.is_none() {
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header_end = pos + 4;
+                        let headers = String::from_utf8_lossy(&req[..header_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(header_end + content_len);
+                    }
+                }
+                if expected_total.is_some_and(|total| req.len() >= total) {
+                    break;
+                }
+            }
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (format!("http://{}", addr), server)
 }
 
 #[cfg(test)]
@@ -906,7 +1017,7 @@ mod tests {
             Err(AppError::Auth(_))
         ));
         assert!(client
-            .get_current_user_from_memory()
+            .get_current_user_from_memory(&http)
             .await
             .unwrap()
             .is_none());
@@ -941,57 +1052,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_verify_two_factor_clears_cookie_when_get_current_user_fails() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for idx in 0..2 {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut req = Vec::new();
-                let mut buf = [0u8; 1024];
-                let mut expected_total: Option<usize> = None;
-                loop {
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    req.extend_from_slice(&buf[..n]);
-                    if expected_total.is_none() {
-                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let header_end = pos + 4;
-                            let headers = String::from_utf8_lossy(&req[..header_end]);
-                            let content_len = headers
-                                .lines()
-                                .find_map(|line| {
-                                    let (k, v) = line.split_once(':')?;
-                                    if k.eq_ignore_ascii_case("content-length") {
-                                        v.trim().parse::<usize>().ok()
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .unwrap_or(0);
-                            expected_total = Some(header_end + content_len);
-                        }
-                    }
-                    if expected_total.is_some_and(|total| req.len() >= total) {
-                        break;
-                    }
-                }
-                let response = if idx == 0 {
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"verified\":true}"
-                } else {
-                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
-                };
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.shutdown().await;
-            }
-        });
+        let (base_url, server) = spawn_scripted_http_server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"verified\":true}",
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        ])
+        .await;
 
         let (client, _temp) = create_test_client();
-        client.set_test_base_path(format!("http://{}", addr)).await;
+        client.set_test_base_path(base_url).await;
         client.set_auth_cookie("pending_2fa_cookie").unwrap();
 
         let err = client
@@ -1000,6 +1068,67 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(client.current_auth_cookie(), None);
         assert!(client.cached_user().await.is_none());
+        server.await.unwrap();
+    }
+
+    const UNAUTHORIZED: &str = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+    #[tokio::test]
+    async fn cookie_401_discards_memory_saved_and_http_session() {
+        let (base_url, server) = spawn_scripted_http_server(vec![UNAUTHORIZED]).await;
+        let (client, _temp) = create_test_client();
+        client.set_test_base_path(base_url).await;
+        client.set_test_established_session("expired_cookie").await;
+        let http = Arc::new(tokio::sync::Mutex::new(HttpClient::new().unwrap()));
+        http.lock()
+            .await
+            .with_auth_cookie("expired_cookie")
+            .unwrap();
+
+        let result = client.get_current_user_from_memory(&http).await;
+
+        assert!(matches!(result, Err(AppError::SessionExpired)));
+        assert_eq!(client.current_auth_cookie(), None);
+        assert!(client.cached_user().await.is_none());
+        assert!(!client.session_store.exists());
+        assert!(!http.lock().await.has_cookies());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cookie_server_error_keeps_session() {
+        let (base_url, server) = spawn_scripted_http_server(vec![
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        ])
+        .await;
+        let (client, _temp) = create_test_client();
+        client.set_test_base_path(base_url).await;
+        client.set_test_established_session("live_cookie").await;
+        let http = Arc::new(tokio::sync::Mutex::new(HttpClient::new().unwrap()));
+
+        let result = client.get_current_user_from_memory(&http).await;
+
+        assert!(matches!(result, Err(AppError::Api(_))));
+        assert_eq!(client.current_auth_cookie().as_deref(), Some("live_cookie"));
+        assert!(client.cached_user().await.is_some());
+        assert!(client.session_store.exists());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn password_401_reports_credentials_and_keeps_saved_session() {
+        let (base_url, server) = spawn_scripted_http_server(vec![UNAUTHORIZED]).await;
+        let (client, _temp) = create_test_client();
+        client.set_test_base_path(base_url).await;
+        client.set_test_established_session("other_cookie").await;
+
+        let result = client.login("user", "wrong", true).await;
+
+        match result {
+            Err(AppError::Auth(message)) => assert_eq!(message, INVALID_CREDENTIALS),
+            other => panic!("unexpected: {:?}", other),
+        }
+        assert!(client.session_store.exists());
         server.await.unwrap();
     }
 

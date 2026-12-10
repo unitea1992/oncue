@@ -168,21 +168,26 @@ fn extract_error_message(body: &str) -> Option<String> {
         .and_then(|error| error.message)
 }
 
+/// Retry-Afterの上限（1日）。監視窓はこれよりずっと短いので、上限を超える値は
+/// どれも窓外停止になり、日時計算の範囲外にも届かない。
+const MAX_RETRY_AFTER_SECS: u64 = 86_400;
+
 /// Retry-Afterヘッダを秒数へ変換する。秒数またはHTTP-dateを受理し、
-/// 解析不能・過去時刻はNone。明示値は切り詰めない(尊重はscheduler側の窓判定)。
+/// 解析不能・過去時刻はNone。上限を超える値は上限に切り詰める（u64に収まらない桁数も含む）。
 fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
     let value = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
         .ok()?
         .trim();
-    if let Ok(secs) = value.parse::<u64>() {
-        return Some(secs);
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = value.parse::<u64>().unwrap_or(u64::MAX);
+        return Some(secs.min(MAX_RETRY_AFTER_SECS));
     }
     if let Ok(date) = chrono::DateTime::parse_from_rfc2822(value) {
         let delta = date.timestamp() - chrono::Utc::now().timestamp();
         if delta > 0 {
-            return Some(delta as u64);
+            return Some((delta as u64).min(MAX_RETRY_AFTER_SECS));
         }
     }
     None
@@ -258,6 +263,16 @@ impl HttpClient {
             .parse()
             .map_err(|_| AppError::InvalidInput("APIのURLが不正です。".to_string()))?;
         add_host_only_secure_auth_cookie(&self.cookie_jar, &url, cookie_value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cookies(&self) -> bool {
+        use reqwest::cookie::CookieStore;
+        self.base_url
+            .parse()
+            .ok()
+            .and_then(|url| self.cookie_jar.cookies(&url))
+            .is_some()
     }
 
     /// CookieJar と reqwest::Client を再構築し、全 Cookie を消去する。
@@ -357,7 +372,12 @@ mod tests {
         let cases: Vec<(&str, Option<u64>)> = vec![
             ("20", Some(20)),
             ("3600", Some(3600)),
+            ("86400", Some(MAX_RETRY_AFTER_SECS)),
+            ("86401", Some(MAX_RETRY_AFTER_SECS)),
+            ("99999999999999999", Some(MAX_RETRY_AFTER_SECS)),
+            ("99999999999999999999999", Some(MAX_RETRY_AFTER_SECS)),
             ("soon", None),
+            ("-5", None),
             ("", None),
         ];
         for (value, expected) in cases {
@@ -386,8 +406,8 @@ mod tests {
 
     #[test]
     fn rate_limit_retry_after_propagates_unmodified() {
-        // Retry-After が HttpError → AppError まで改変されないことを1本で確認する。
-        // 明示値は切り詰めない。尊重と窓外停止はscheduler側の判定。
+        // 上限内のRetry-Afterが HttpError → AppError まで改変されないことを1本で確認する。
+        // 尊重と窓外停止はscheduler側の判定。
         let headers = headers_with_retry_after("3600");
         match map_status(429, &headers, None) {
             Err(HttpError::RateLimited { retry_after_secs }) => {
@@ -412,12 +432,19 @@ mod tests {
         }
         .into();
         assert_eq!(app.retry_after_secs(), None);
-        // 遠い未来のHTTP-dateも端まで通す（実API不要の防衛線）。
+        // 上限内の遠い未来のHTTP-dateも端まで通し、上限を超える日時は上限に切り詰める。
         let far_future = (chrono::Utc::now() + chrono::Duration::seconds(7200))
             .format("%a, %d %b %Y %H:%M:%S GMT")
             .to_string();
         let parsed = parse_retry_after(&headers_with_retry_after(&far_future)).unwrap();
         assert!((7100..=7300).contains(&parsed), "got {}", parsed);
+        let beyond_cap = (chrono::Utc::now() + chrono::Duration::days(30))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        assert_eq!(
+            parse_retry_after(&headers_with_retry_after(&beyond_cap)),
+            Some(MAX_RETRY_AFTER_SECS)
+        );
     }
 
     #[test]

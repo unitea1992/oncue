@@ -6,6 +6,7 @@ import {
   stopReasonKind,
   formatInvokeError,
   isCandidateJoinable,
+  isSessionExpiredError,
   type ApiBudgetEstimate,
   type AppConfig,
   type Candidate,
@@ -18,6 +19,7 @@ import {
   type StopReason,
 } from '../lib/tauri';
 import { describeCue, isPhaseActive } from '../lib/cue';
+import { useAuth } from '../features/auth/AuthContext';
 import { isOccurrenceHandled, markOccurrenceHandled, useAutoStartState } from '../lib/autoStart';
 import { formatHms, formatMonthDayHm, formatSchedule, nextOccurrence } from '../lib/format';
 import { CandidateChooser } from '../components/CandidateChooser';
@@ -61,6 +63,7 @@ interface MonitorPageProps {
 
 export function MonitorPage({ onOpenEvents }: MonitorPageProps) {
   const now = useNow();
+  const { expireSession } = useAuth();
   const autoStart = useAutoStartState();
   const [preflight, setPreflight] = useState<PreflightResult | null>(null);
   const [initializing, setInitializing] = useState(true);
@@ -190,6 +193,10 @@ export function MonitorPage({ onOpenEvents }: MonitorPageProps) {
       await api.monitor.start(presetId);
       applyStatus(await api.monitor.getStatus());
     } catch (err) {
+      if (isSessionExpiredError(err)) {
+        expireSession(err);
+        return;
+      }
       setActionError(formatInvokeError(err, '監視を始められませんでした。\nもう一度試してください。'));
     } finally {
       setStarting(false);

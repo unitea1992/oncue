@@ -1,6 +1,6 @@
 use crate::domain::models::{ApiBudgetEstimate, AppError, Candidate, CandidateDisplayName};
 use crate::infra::http_client::HttpClient;
-use crate::services::{base_poll_interval_secs, count_base_polls};
+use crate::services::count_base_polls;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -100,23 +100,6 @@ impl VrchatApiService {
         Ok(())
     }
 
-    /// 秘密を含めない診断用の試し取得。1GET + カレンダー取得を雛形エンドポイントの証跡にまとめる。
-    /// 取得自体は通常認証で行い、出力に秘密を含めない。
-    /// カレンダー取得失敗時は候補証跡を優先し、calendarAvailable=falseで返す。
-    pub async fn probe_secret_free_diagnostic(
-        &self,
-        user_id: &str,
-        group_id: &str,
-    ) -> Result<serde_json::Value, AppError> {
-        let instances = self
-            .get_group_instances_for_group(user_id, group_id)
-            .await?;
-        let calendar = self.get_group_calendar(group_id, None).await;
-        let calendar_available = calendar.is_ok();
-        let events = calendar.unwrap_or_default();
-        build_secret_free_diagnostic(group_id, &instances.instances, &events, calendar_available)
-    }
-
     pub async fn get_group_summary(&self, group_id: &str) -> Result<GroupSummary, AppError> {
         ensure_path_segment(group_id)?;
         let endpoint = format!("/groups/{}", group_id);
@@ -204,15 +187,7 @@ impl VrchatApiService {
             should_block: estimated_requests >= BUDGET_BLOCK_THRESHOLD,
         }
     }
-
-    /// 現在のpoll間隔(秒)。UI表示用。スケジューラと同一関数を使う。
-    pub fn current_poll_interval_secs(&self, event_start: DateTime<Utc>) -> u64 {
-        base_poll_interval_secs(Utc::now(), event_start)
-    }
 }
-
-/// 診断出力のエンドポイント雛形。実際のIDは証跡へ出さない。
-pub const DIAG_ENDPOINT_TEMPLATE: &str = "/users/{userId}/instances/groups/{groupId}";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -442,109 +417,6 @@ pub fn redact_location_tag(value: &str) -> String {
         Some((head, _)) => head.to_string(),
         None => value.to_string(),
     }
-}
-
-/// secret-free診断の候補1件分。人間比較用のevidenceのみ。秘密は含めない。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DiagnosticCandidate {
-    pub location: String,
-    pub display_name: Option<String>,
-    pub full: bool,
-    pub has_capacity_for_you: Option<bool>,
-    pub queue_enabled: Option<bool>,
-    pub queue_size: Option<i32>,
-    pub user_count: i32,
-    pub capacity: Option<i32>,
-    pub world_id: String,
-    pub calendar_entry_id: Option<String>,
-}
-
-/// 診断JSONに秘密情報が混ざっていないか検査する。deny-list該当でfailさせる。
-/// userId/cookie/Authorization/nonce等は証跡へ含めない。
-fn deny_list_hit(serialized: &str) -> Option<&'static str> {
-    const KEY_TOKENS: &[&str] = &[
-        "\"password\"",
-        "\"cookie\"",
-        "\"authorization\"",
-        "\"set-cookie\"",
-        "\"token\"",
-        "\"session\"",
-        "\"nonce\"",
-        "\"auth\"",
-        "\"secret\"",
-        "\"apikey\"",
-        "\"api_key\"",
-        "\"userid\"",
-        "\"user_id\"",
-    ];
-    const VALUE_TOKENS: &[&str] = &["auth=", "nonce(", "~hidden(", "~nonce(", "usr_"];
-    let lowered = serialized.to_lowercase();
-    for token in KEY_TOKENS {
-        if lowered.contains(token) {
-            return Some(token);
-        }
-    }
-    if let Some(token) = VALUE_TOKENS
-        .iter()
-        .copied()
-        .find(|token| lowered.contains(token))
-    {
-        return Some(token);
-    }
-    None
-}
-
-/// 秘密を含めない診断出力を組み立てる。禁止リストの検出で失敗させる。
-/// `userId` / `cookie` / `Authorization` / `nonce` は含めない。エンドポイントは雛形のみ。
-pub fn build_secret_free_diagnostic(
-    group_id: &str,
-    instances: &[DetailedInstance],
-    events: &[CalendarEvent],
-    calendar_available: bool,
-) -> Result<serde_json::Value, AppError> {
-    let candidates: Vec<DiagnosticCandidate> = instances
-        .iter()
-        .map(|d| DiagnosticCandidate {
-            location: redact_location_tag(&d.location),
-            display_name: d.display_name.clone(),
-            full: d.full,
-            has_capacity_for_you: d.has_capacity_for_you,
-            queue_enabled: d.queue_enabled,
-            queue_size: d.queue_size,
-            user_count: d.user_count,
-            capacity: d.capacity,
-            world_id: d.world_id.clone(),
-            calendar_entry_id: d.calendar_entry_id.clone(),
-        })
-        .collect();
-    let calendar_events: Vec<serde_json::Value> = events
-        .iter()
-        .map(|e| {
-            serde_json::json!({
-                "id": e.id,
-                "occurrenceKind": e.occurrence_kind,
-                "recurrence": e.recurrence,
-            })
-        })
-        .collect();
-    let export = serde_json::json!({
-        "endpointTemplate": DIAG_ENDPOINT_TEMPLATE,
-        "groupId": group_id,
-        "candidateCount": candidates.len(),
-        "candidates": candidates,
-        "calendarEventCount": calendar_events.len(),
-        "calendarEvents": calendar_events,
-        "calendarAvailable": calendar_available,
-    });
-    let serialized = serde_json::to_string(&export).map_err(AppError::from)?;
-    if let Some(token) = deny_list_hit(&serialized) {
-        return Err(AppError::Operation(format!(
-            "診断出力に秘密情報の疑いがあるため失敗させます（検出: {}）。値を送らず管理者に連絡してください。",
-            token
-        )));
-    }
-    Ok(export)
 }
 
 /// 名前補完ループを即中断し呼び出し元へ伝播すべきエラー種別。
@@ -992,76 +864,6 @@ mod tests {
         assert_eq!(recurrence.timezone.as_deref(), Some("Asia/Tokyo"));
         assert_eq!(events[1].occurrence_kind, None);
         assert_eq!(events[1].recurrence, None);
-    }
-
-    fn diagnostic_instance(location: &str) -> DetailedInstance {
-        DetailedInstance {
-            id: "inst_1".to_string(),
-            instance_id: "12345~group(grp_test)".to_string(),
-            location: location.to_string(),
-            world_id: "wrld_test".to_string(),
-            world: None,
-            display_name: Some("Event Instance".to_string()),
-            full: false,
-            has_capacity_for_you: Some(true),
-            queue_enabled: Some(false),
-            queue_size: Some(0),
-            user_count: 12,
-            capacity: Some(40),
-            calendar_entry_id: Some("cal_1".to_string()),
-        }
-    }
-
-    #[test]
-    fn diagnostic_export_normal_shape() {
-        // 正常系の証拠保持と人間比較用IDの露出を1本で確認する。
-        // 失敗系（deny-list漏えい）は別に独立維持する。
-        let instances = vec![diagnostic_instance(
-            "wrld_test:12345~hidden(usr_c1644b5b)~region(eu)~nonce(27e8414a)",
-        )];
-        let export = build_secret_free_diagnostic("grp_test", &instances, &[], true).unwrap();
-        assert_eq!(export["endpointTemplate"], DIAG_ENDPOINT_TEMPLATE);
-        assert_eq!(export["groupId"], "grp_test");
-        assert_eq!(export["candidateCount"], 1);
-        assert_eq!(export["candidates"][0]["location"], "wrld_test:12345");
-        assert_eq!(export["candidates"][0]["calendarEntryId"], "cal_1");
-        assert_eq!(export["candidates"][0]["hasCapacityForYou"], true);
-        // 実ID・nonceは出さない。
-        let serialized = serde_json::to_string(&export).unwrap();
-        assert!(!serialized.contains("nonce"));
-        assert!(!serialized.contains("usr_"));
-        assert!(!serialized.contains("27e8414a"));
-        // カレンダー側のIDも人間比較可能。
-        let events = vec![CalendarEvent {
-            id: "evt_1".to_string(),
-            title: "Weekly Event".to_string(),
-            starts_at: "2026-09-06T12:00:00Z".parse().unwrap(),
-            ends_at: "2026-09-06T13:00:00Z".parse().unwrap(),
-            description: None,
-            uses_instance_overflow: None,
-            occurrence_kind: Some("series".to_string()),
-            recurrence: Some(CalendarRecurrence {
-                frequency: Some("weekly".to_string()),
-                interval: Some(1),
-                days_of_week: vec!["sunday".to_string()],
-                timezone: Some("Asia/Tokyo".to_string()),
-            }),
-        }];
-        let export = build_secret_free_diagnostic("grp_test", &instances, &events, true).unwrap();
-        assert_eq!(export["candidateCount"], 1);
-        assert_eq!(export["calendarEventCount"], 1);
-        assert_eq!(export["calendarEvents"][0]["id"], "evt_1");
-        assert_eq!(
-            export["calendarEvents"][0]["recurrence"]["frequency"],
-            "weekly"
-        );
-    }
-
-    #[test]
-    fn diagnostic_export_fails_on_deny_list_hit() {
-        let mut leaked = diagnostic_instance("wrld_test:12345");
-        leaked.display_name = Some("auth=stolen-cookie-value".to_string());
-        assert!(build_secret_free_diagnostic("grp_test", &[leaked], &[], true).is_err());
     }
 
     #[test]

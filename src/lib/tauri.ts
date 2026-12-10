@@ -266,6 +266,11 @@ export interface ApiActionTestResult {
   message: string;
 }
 
+/** サーバー側でログイン状態が失効した（バックエンドは保存済みの状態も破棄済み）。Rust側 `AppError::SessionExpired`。 */
+export function isSessionExpiredError(err: unknown): boolean {
+  return !!err && typeof err === 'object' && 'kind' in err && err.kind === 'sessionExpired';
+}
+
 export function formatInvokeError(err: unknown, fallback: string): string {
   const message =
     typeof err === 'string'

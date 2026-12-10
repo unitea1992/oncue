@@ -19,11 +19,11 @@ import './styles/monitor.css';
 import './styles/events.css';
 
 function App() {
-  const { isAuthenticated, loading } = useAuth();
+  const { isAuthenticated, loading, expireSession } = useAuth();
   const [booted, setBooted] = useState(false);
   const [activePage, setActivePage] = useState<AppPage>('monitor');
   const [vrchatRunning, setVrchatRunning] = useState(false);
-  useAutoStart(isAuthenticated);
+  useAutoStart(isAuthenticated, expireSession);
 
   useEffect(() => {
     if (!isAuthenticated) return;

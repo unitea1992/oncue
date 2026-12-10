@@ -25,16 +25,14 @@ pub async fn check_preflight(state: State<'_, AppState>) -> Result<PreflightResu
     let protocol_handler_available = JoinService::check_protocol_handler();
     let vrchat_process_detected = JoinService::check_vrchat_process();
 
-    let saved_session_valid = state.session_store.exists() && state.session_store.load().is_ok();
+    // 数秒ごとに呼ばれるため復号はしない。壊れた・失効した保存は起動時の復元と
+    // 401の検出で消えるので、存在だけで「保存したか」を表せる。
+    let saved_session_valid = state.session_store.exists();
 
     let websocket_connected = state.websocket_service.is_connected().await;
     let websocket_connection_state = state.websocket_service.get_connection_state().await;
     let websocket_last_error = state.websocket_service.get_last_error().await;
-    let log_file_writable = state
-        .log_writer
-        .try_lock()
-        .map(|writer| writer.file_available())
-        .unwrap_or(false);
+    let log_file_writable = state.log_writer.lock().await.file_available();
 
     let mut blockers = Vec::new();
 

@@ -3,8 +3,10 @@ use crate::domain::models::{
     CandidateDisplayName, CandidateSelection, MonitorConfig, MonitorSnapshot, MonitorState,
     PendingTarget, StopReason,
 };
+use crate::infra::http_client::HttpClient;
 use crate::logging::{LogEvent, LogLevel, LogWriter};
 use crate::services::join_service::JoinService;
+use crate::services::sdk_auth_client::SdkAuthClient;
 use crate::services::vrchat_api::{
     candidates_from_detailed, is_abortable_name_lookup_error, redact_location_tag, VrchatApiService,
 };
@@ -87,7 +89,8 @@ enum RateLimitDecision {
     StopWindowExceeded,
 }
 
-/// 明示Retry-Afterは切り詰めず尊重する。待機が監視期限を超えるなら送信せず終了。
+/// 明示Retry-Afterは尊重する。待機が監視期限を超えるなら送信せず終了。
+/// 日時計算の範囲を超える値もpanicさせず期限超過として扱う。
 /// 上限付き指数backoffはヘッダ無しの場合のみ。
 fn decide_rate_limit_wait(
     retry_after_secs: Option<u64>,
@@ -99,11 +102,13 @@ fn decide_rate_limit_wait(
         Some(explicit) => explicit,
         None => rate_limit_backoff_secs(hits),
     };
-    let wait = Duration::seconds(wait_secs.min(i64::MAX as u64) as i64);
-    if now + wait > monitor_end {
-        RateLimitDecision::StopWindowExceeded
-    } else {
-        RateLimitDecision::Wait(wait_secs)
+    let resume_at = i64::try_from(wait_secs)
+        .ok()
+        .and_then(Duration::try_seconds)
+        .and_then(|wait| now.checked_add_signed(wait));
+    match resume_at {
+        Some(resume_at) if resume_at <= monitor_end => RateLimitDecision::Wait(wait_secs),
+        _ => RateLimitDecision::StopWindowExceeded,
     }
 }
 
@@ -297,6 +302,9 @@ pub struct MonitorService {
     vrchat_api: Arc<VrchatApiService>,
     join_service: Arc<JoinService>,
     websocket_service: Arc<WebsocketService>,
+    /// 監視中の401で失効したセッションを捨てるために使う。
+    sdk_auth_client: Arc<SdkAuthClient>,
+    http_client: Arc<Mutex<HttpClient>>,
     log_writer: Arc<Mutex<LogWriter>>,
     lifecycle: Arc<Mutex<Lifecycle>>,
     snapshot: Arc<RwLock<MonitorSnapshot>>,
@@ -309,11 +317,15 @@ impl MonitorService {
         join_service: Arc<JoinService>,
         log_writer: Arc<Mutex<LogWriter>>,
         websocket_service: Arc<WebsocketService>,
+        sdk_auth_client: Arc<SdkAuthClient>,
+        http_client: Arc<Mutex<HttpClient>>,
     ) -> Self {
         Self {
             vrchat_api,
             join_service,
             websocket_service,
+            sdk_auth_client,
+            http_client,
             log_writer,
             lifecycle: Arc::new(Mutex::new(Lifecycle {
                 generation: 0,
@@ -324,38 +336,31 @@ impl MonitorService {
         }
     }
 
+    async fn write_log(&self, event: LogEvent) {
+        let _ = self.log_writer.lock().await.log(event);
+    }
+
     async fn log_info(&self, message: &str) {
-        let event = LogEvent::info("monitor", message);
-        if let Ok(mut writer) = self.log_writer.try_lock() {
-            let _ = writer.log(event);
-        }
+        self.write_log(LogEvent::info("monitor", message)).await;
     }
 
     async fn log_error(&self, message: &str) {
-        let event = LogEvent::error("monitor", message);
-        if let Ok(mut writer) = self.log_writer.try_lock() {
-            let _ = writer.log(event);
-        }
+        self.write_log(LogEvent::error("monitor", message)).await;
     }
 
     async fn log_warn(&self, message: &str) {
-        let event = LogEvent::warn("monitor", message);
-        if let Ok(mut writer) = self.log_writer.try_lock() {
-            let _ = writer.log(event);
-        }
+        self.write_log(LogEvent::warn("monitor", message)).await;
     }
 
     async fn log_debug(&self, message: &str) {
-        let event = LogEvent {
+        self.write_log(LogEvent {
             timestamp: chrono::Utc::now(),
             level: LogLevel::Debug,
             category: "monitor".to_string(),
             message: message.to_string(),
             details: None,
-        };
-        if let Ok(mut writer) = self.log_writer.try_lock() {
-            let _ = writer.log(event);
-        }
+        })
+        .await;
     }
 
     fn format_jst(dt: DateTime<Utc>) -> String {
@@ -401,21 +406,9 @@ impl MonitorService {
         self.snapshot.read().await.state.clone()
     }
 
-    pub async fn get_stop_reason(&self) -> Option<StopReason> {
-        self.snapshot.read().await.stop_reason.clone()
-    }
-
-    pub async fn get_config(&self) -> Option<MonitorConfig> {
-        self.snapshot.read().await.config.clone()
-    }
-
     /// 整合したスナップショットを単一ロックで返す。
     pub async fn get_snapshot(&self) -> MonitorSnapshot {
         self.snapshot.read().await.clone()
-    }
-
-    pub async fn get_pending_target(&self) -> Option<PendingTarget> {
-        self.snapshot.read().await.pending_target.clone()
     }
 
     async fn is_current(&self, generation: u64) -> bool {
@@ -751,12 +744,16 @@ impl MonitorService {
 
     async fn handle_poll_error(&self, ctx: &mut RunContext, error: AppError) -> PollAction {
         match error {
+            // 監視の取得はCookie認証なので、Authは401（サーバー側の失効）。
             AppError::Auth(message) => {
                 self.log_error(&format!(
                     "認証が無効です。再ログインしてください: {}",
                     message
                 ))
                 .await;
+                self.sdk_auth_client
+                    .invalidate_expired_session(&self.http_client)
+                    .await;
                 PollAction::Finished(StopReason::AuthInvalid)
             }
             AppError::Forbidden(message) => {
@@ -1253,7 +1250,7 @@ impl MonitorService {
 mod tests {
     use super::*;
     use crate::domain::models::EventSchedule;
-    use crate::infra::http_client::HttpClient;
+    use crate::storage::SessionStore;
     use tempfile::TempDir;
     fn test_window_preset(id: &str, starts_at: DateTime<Utc>) -> Preset {
         Preset {
@@ -1275,15 +1272,21 @@ mod tests {
     }
 
     fn create_test_service() -> MonitorService {
-        let http_client = Arc::new(Mutex::new(HttpClient::new().expect("http client")));
-        let vrchat_api = Arc::new(VrchatApiService::new(http_client));
-        let join_service = Arc::new(JoinService::new());
-        let websocket_service = Arc::new(WebsocketService::new());
+        service_with_http_client(HttpClient::new().expect("http client"))
+    }
+
+    fn service_with_http_client(http_client: HttpClient) -> MonitorService {
+        let dir = TempDir::new().expect("tempdir");
+        let session_store = Arc::new(SessionStore::with_custom_path(dir.path()));
+        std::mem::forget(dir);
+        let http_client = Arc::new(Mutex::new(http_client));
         MonitorService::new(
-            vrchat_api,
-            join_service,
+            Arc::new(VrchatApiService::new(http_client.clone())),
+            Arc::new(JoinService::new()),
             log_writer_for_test(),
-            websocket_service,
+            Arc::new(WebsocketService::new()),
+            Arc::new(SdkAuthClient::new(session_store).expect("sdk auth client")),
+            http_client,
         )
     }
 
@@ -1413,6 +1416,16 @@ mod tests {
         assert_eq!(wait(1), 10);
         assert_eq!(wait(2), 20);
         assert_eq!(wait(10), RATE_LIMIT_BACKOFF_CAP_SECS);
+        // 日時計算の範囲外（加算で溢れる値・TimeDeltaに収まらない値）もpanicせず停止する。
+        for huge in [10_000_000_000_000, 99_999_999_999_999_999, u64::MAX] {
+            assert!(
+                matches!(
+                    decide_rate_limit_wait(Some(huge), 1, now, far_end),
+                    RateLimitDecision::StopWindowExceeded
+                ),
+                "huge={huge}"
+            );
+        }
     }
     #[test]
     fn test_deadline_reason_prefers_unverifiable_then_full() {
@@ -1623,18 +1636,7 @@ mod tests {
     }
 
     fn create_test_service_with_base_url(base_url: String) -> MonitorService {
-        let http_client = Arc::new(Mutex::new(
-            HttpClient::with_base_url(base_url).expect("http client"),
-        ));
-        let vrchat_api = Arc::new(VrchatApiService::new(http_client));
-        let join_service = Arc::new(JoinService::new());
-        let websocket_service = Arc::new(WebsocketService::new());
-        MonitorService::new(
-            vrchat_api,
-            join_service,
-            log_writer_for_test(),
-            websocket_service,
-        )
+        service_with_http_client(HttpClient::with_base_url(base_url).expect("http client"))
     }
 
     fn test_run_context(generation: u64) -> RunContext {
@@ -1781,6 +1783,10 @@ mod tests {
         let (base_url, detail_hits, server) =
             spawn_poll_mock_server("HTTP/1.1 401 Unauthorized").await;
         let service = create_test_service_with_base_url(base_url);
+        service
+            .sdk_auth_client
+            .set_test_established_session("expired_cookie")
+            .await;
         let mut ctx = test_run_context(0);
 
         let action = service.poll_and_process(&mut ctx).await;
@@ -1789,6 +1795,10 @@ mod tests {
             PollAction::Finished(StopReason::AuthInvalid)
         ));
         assert_eq!(detail_hits.load(Ordering::SeqCst), 1);
+        // 失効したセッションは保存ごと捨て、次の開始でログイン画面へ戻れるようにする。
+        assert_eq!(service.sdk_auth_client.current_auth_cookie(), None);
+        assert!(service.sdk_auth_client.cached_user().await.is_none());
+        assert!(!service.sdk_auth_client.has_saved_session());
 
         server.abort();
     }

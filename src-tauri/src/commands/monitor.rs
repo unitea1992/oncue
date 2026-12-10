@@ -76,14 +76,14 @@ fn load_preset(state: &AppState, preset_id: &str) -> Result<Preset, AppError> {
 /// メモリ認証を正本とする。保存セッションの復元は起動時のみで、
 /// 通常コマンドで保存Cookieを再投入しない。
 /// Cookie伝搬はSDKの認証更新境界へ一任し、旧認証の再投入を防ぐ。
+/// メモリにセッションが無いのは、画面がログイン中のまま監視側で失効を破棄した後なので、
+/// 401と同じ `SessionExpired` で画面をログインへ戻す。
 async fn prepare_authenticated_client(state: &AppState) -> Result<CurrentUser, AppError> {
     let current_user = state
         .sdk_auth_client
-        .get_current_user_from_memory()
+        .get_current_user_from_memory(&state.http_client)
         .await?
-        .ok_or_else(|| {
-            AppError::Auth("ログインが必要です。ログインし直してください。".to_string())
-        })?;
+        .ok_or(AppError::SessionExpired)?;
 
     state
         .sdk_auth_client
@@ -146,12 +146,10 @@ pub async fn start_monitoring(
             }
         }
         if !connected {
-            if let Ok(mut writer) = state.log_writer.try_lock() {
-                let _ = writer.log(crate::logging::LogEvent::warn(
-                    "monitor",
-                    "WebSocketに接続できないまま監視を開始します。入室確認は送信済み・確認不能になります。",
-                ));
-            }
+            let _ = state.log_writer.lock().await.log(crate::logging::LogEvent::warn(
+                "monitor",
+                "WebSocketに接続できないまま監視を開始します。入室確認は送信済み・確認不能になります。",
+            ));
         }
     }
 

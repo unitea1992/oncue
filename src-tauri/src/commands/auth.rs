@@ -197,6 +197,7 @@ pub async fn logout(state: State<'_, AppState>) -> Result<(), AppError> {
 mod tests {
     use super::*;
     use crate::logging::LogLevel;
+    use crate::services::sdk_auth_client::spawn_scripted_http_server;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -225,58 +226,9 @@ mod tests {
         assert_eq!(state.sdk_auth_client.current_auth_cookie(), None);
     }
 
-    async fn spawn_two_factor_mock_server(
-        responses: Vec<&'static str>,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for response in responses {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut req = Vec::new();
-                let mut buf = [0u8; 1024];
-                let mut expected_total: Option<usize> = None;
-                loop {
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    req.extend_from_slice(&buf[..n]);
-                    if expected_total.is_none() {
-                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let header_end = pos + 4;
-                            let headers = String::from_utf8_lossy(&req[..header_end]);
-                            let content_len = headers
-                                .lines()
-                                .find_map(|line| {
-                                    let (k, v) = line.split_once(':')?;
-                                    if k.eq_ignore_ascii_case("content-length") {
-                                        v.trim().parse::<usize>().ok()
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .unwrap_or(0);
-                            expected_total = Some(header_end + content_len);
-                        }
-                    }
-                    if expected_total.is_some_and(|total| req.len() >= total) {
-                        break;
-                    }
-                }
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.shutdown().await;
-            }
-        });
-        (format!("http://{}", addr), server)
-    }
-
     #[tokio::test]
     async fn verify_two_factor_keeps_cookie_and_returns_err_on_invalid_code() {
-        let (base_url, server) = spawn_two_factor_mock_server(vec![
+        let (base_url, server) = spawn_scripted_http_server(vec![
             "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"verified\":false}",
         ])
         .await;
@@ -304,7 +256,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 34\r\nConnection: close\r\n\r\n{\"requiresTwoFactorAuth\":[\"totp\"]}",
         ];
         for second_response in cases {
-            let (base_url, server) = spawn_two_factor_mock_server(vec![
+            let (base_url, server) = spawn_scripted_http_server(vec![
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"verified\":true}",
                 second_response,
             ])

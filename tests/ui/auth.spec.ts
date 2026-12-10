@@ -38,6 +38,36 @@ describe('auth (Layer A)', () => {
     await expect($('[data-testid="cue-title"]')).toHaveText('監視するイベントがありません');
   });
 
+  it('監視開始でログイン状態の失効を受けるとログイン画面へ戻る', async () => {
+    await browser.url('/');
+    await mockCommands({
+      login: { success: true, user: E2E_USER },
+      get_config: { theme: 'light', selectedPresetId: 'p1' },
+      get_presets: [
+        {
+          id: 'p1',
+          label: 'E2Eイベント',
+          groupId: 'g1',
+          groupName: 'E2E',
+          schedule: { kind: 'once', startsAt: '2026-12-24T10:00:00.000Z' },
+        },
+      ],
+      get_api_budget_estimate: null,
+      get_monitor_status: { state: 'Idle', stopReason: null, config: { presetId: 'p1' } },
+    });
+    await getMockCommand('start_monitoring')?.mockRejectedValueOnce({
+      kind: 'sessionExpired',
+      message: 'ログイン状態の有効期限が切れました。ログインし直してください。',
+    });
+
+    await fillLogin();
+    await $('//button[normalize-space()="今すぐ監視を始める"]').click();
+
+    await expect($('#login-username')).toBeDisplayed();
+    const errorText = await $('#login-error').getText();
+    expect(errorText).toContain('ログイン状態の有効期限が切れました');
+  });
+
   it('2FAを取り消してログインに戻れる', async () => {
     await browser.url('/');
     await mockCommands({

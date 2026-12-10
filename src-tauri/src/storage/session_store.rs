@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -66,6 +66,23 @@ pub struct SessionData {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
+impl Zeroize for SessionData {
+    fn zeroize(&mut self) {
+        self.auth_cookie.zeroize();
+        self.user_id.zeroize();
+        self.username.zeroize();
+        self.profile_icon_url.zeroize();
+    }
+}
+
+impl Drop for SessionData {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SessionData {}
+
 pub struct SessionStore {
     paths: PortablePaths,
     crypto: SessionCrypto,
@@ -111,11 +128,7 @@ impl SessionStore {
             return Err(SessionError::InvalidData);
         }
 
-        let decrypted = Zeroizing::new(
-            self.crypto
-                .decrypt(&encrypted)
-                .map_err(|_| SessionError::InvalidData)?,
-        );
+        let decrypted = Zeroizing::new(self.crypto.decrypt(&encrypted)?);
 
         let json = std::str::from_utf8(&decrypted).map_err(|_| SessionError::InvalidData)?;
 
@@ -133,6 +146,11 @@ impl SessionStore {
 
     pub fn exists(&self) -> bool {
         self.paths.session_file().exists()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_file(&self) -> std::path::PathBuf {
+        self.paths.session_file()
     }
 }
 
@@ -579,6 +597,17 @@ mod tests {
             source_event_id: None,
             preferred_instance_name: None,
         }
+    }
+
+    #[test]
+    fn undecryptable_session_file_reports_crypto_error() {
+        let dir = TempDir::new().unwrap();
+        let store = SessionStore::with_custom_path(dir.path());
+        let path = store.session_file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not-a-dpapi-blob").unwrap();
+
+        assert!(matches!(store.load(), Err(SessionError::Crypto(_))));
     }
 
     #[test]

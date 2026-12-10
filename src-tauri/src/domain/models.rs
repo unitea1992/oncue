@@ -33,6 +33,9 @@ pub enum AppError {
     Operation(String),
     #[error("操作を取り消しました。")]
     Cancelled,
+    /// Cookie認証の401。保存セッションも破棄済みで、画面はログインへ戻す。
+    #[error("ログイン状態の有効期限が切れました。ログインし直してください。")]
+    SessionExpired,
 }
 
 impl AppError {
@@ -54,13 +57,20 @@ impl serde::Serialize for AppError {
     where
         S: serde::Serializer,
     {
-        let text = match self {
+        match self {
             AppError::RateLimit {
                 retry_after_secs: Some(secs),
-            } => format!("{}（{}秒後に再試行できます）", self, secs),
-            _ => self.to_string(),
-        };
-        serializer.serialize_str(&text)
+            } => serializer.serialize_str(&format!("{}（{}秒後に再試行できます）", self, secs)),
+            // 画面側が文言に頼らずログイン画面へ戻せるよう、これだけ種別付きで返す。
+            AppError::SessionExpired => {
+                use serde::ser::SerializeStruct;
+                let mut state = serializer.serialize_struct("AppError", 2)?;
+                state.serialize_field("kind", "sessionExpired")?;
+                state.serialize_field("message", &self.to_string())?;
+                state.end()
+            }
+            _ => serializer.serialize_str(&self.to_string()),
+        }
     }
 }
 
@@ -597,6 +607,21 @@ pub fn select_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_expired_serializes_with_kind_and_others_stay_plain_text() {
+        assert_eq!(
+            serde_json::to_value(AppError::SessionExpired).unwrap(),
+            serde_json::json!({
+                "kind": "sessionExpired",
+                "message": "ログイン状態の有効期限が切れました。ログインし直してください。"
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(AppError::Auth("x".to_string())).unwrap(),
+            serde_json::json!("x")
+        );
+    }
 
     fn create_test_candidate(
         display_name: Option<String>,
