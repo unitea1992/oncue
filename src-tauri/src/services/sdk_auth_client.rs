@@ -1131,8 +1131,12 @@ mod tests {
         let (client, _temp) = create_test_client();
         client.set_test_base_path(base_url).await;
         client.set_test_established_session("other_cookie").await;
+        // 資格情報の固定値をコードに置かない（コード走査の検出対象）。モックは中身を見ない。
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).unwrap();
+        let password: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
 
-        let result = client.login("user", "wrong", true).await;
+        let result = client.login("user", &password, true).await;
 
         match result {
             Err(AppError::Auth(message)) => assert_eq!(message, INVALID_CREDENTIALS),
