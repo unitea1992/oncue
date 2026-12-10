@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import { api, formatInvokeError } from './tauri';
+import { api, formatInvokeError, isSessionExpiredError } from './tauri';
 
 /**
  * 時間になったら自動で監視を始める。
@@ -48,7 +48,7 @@ export function useAutoStartState() {
   );
 }
 
-async function tick() {
+async function tick(onSessionExpired: (err: unknown) => void) {
   let config;
   let status;
   try {
@@ -92,17 +92,24 @@ async function tick() {
     handled.add(key);
     emit(null);
   } catch (err) {
+    // ログイン状態が失効していれば、何度試しても始まらない。ログイン画面へ戻すと再試行も止まる。
+    // 印は付けないので、ログインし直せば同じ回でも自動で始める
+    if (isSessionExpiredError(err)) {
+      emit(null);
+      onSessionExpired(err);
+      return;
+    }
     // 失敗した回は印を付けず、少し待ってからもう一度試す（VRChat を起動すれば始まる）
     emit(formatInvokeError(err, '自動で監視を始められませんでした。'));
   }
 }
 
 /** ログイン中だけ動かす */
-export function useAutoStart(enabled: boolean) {
+export function useAutoStart(enabled: boolean, onSessionExpired: (err: unknown) => void) {
   useEffect(() => {
     if (!enabled) return;
-    void tick();
-    const id = window.setInterval(() => void tick(), TICK_MS);
+    void tick(onSessionExpired);
+    const id = window.setInterval(() => void tick(onSessionExpired), TICK_MS);
     return () => window.clearInterval(id);
-  }, [enabled]);
+  }, [enabled, onSessionExpired]);
 }

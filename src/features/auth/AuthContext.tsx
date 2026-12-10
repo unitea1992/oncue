@@ -22,11 +22,14 @@ interface AuthContextType {
   logout: () => Promise<void>;
   /** 2FA待ちの取消。バックエンドの未確定Cookieを破棄し、ログイン入力は保持する。 */
   cancelTwoFactor: () => Promise<void>;
+  /** ログイン状態の失効を受けてログイン画面へ戻し、理由を表示する。 */
+  expireSession: (err: unknown) => void;
   clearError: () => void;
 }
 
 const TWO_FACTOR_FAILED = '確認コードが違うか、有効期限が切れています。\n新しいコードを入力してください。';
 const TWO_FACTOR_SESSION_RESET = '認証状態をリセットしました。\nお手数ですが、もう一度ログインしてください。';
+const SESSION_EXPIRED = 'ログイン状態の有効期限が切れました。ログインし直してください。';
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
@@ -152,6 +155,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const expireSession = useCallback((err: unknown) => {
+    setUser(null);
+    setRequiresTwoFactor(null);
+    setPendingUsername('');
+    setError(formatInvokeError(err, SESSION_EXPIRED));
+  }, []);
+
   const clearError = useCallback(() => {
     setError(null);
   }, []);
@@ -176,6 +186,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     verifyTwoFactor,
     logout,
     cancelTwoFactor,
+    expireSession,
     clearError,
   };
 

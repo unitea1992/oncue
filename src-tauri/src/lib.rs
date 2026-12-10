@@ -77,6 +77,8 @@ impl AppState {
             join_service.clone(),
             log_writer.clone(),
             websocket_service.clone(),
+            sdk_auth_client.clone(),
+            http_client.clone(),
         ));
 
         Ok(Self {

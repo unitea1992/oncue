@@ -38,6 +38,76 @@ describe('auth (Layer A)', () => {
     await expect($('[data-testid="cue-title"]')).toHaveText('監視するイベントがありません');
   });
 
+  it('監視開始でログイン状態の失効を受けるとログイン画面へ戻る', async () => {
+    await browser.url('/');
+    await mockCommands({
+      login: { success: true, user: E2E_USER },
+      get_config: { theme: 'light', selectedPresetId: 'p1' },
+      get_presets: [
+        {
+          id: 'p1',
+          label: 'E2Eイベント',
+          groupId: 'g1',
+          groupName: 'E2E',
+          schedule: { kind: 'once', startsAt: '2026-12-24T10:00:00.000Z' },
+        },
+      ],
+      get_api_budget_estimate: null,
+      get_monitor_status: { state: 'Idle', stopReason: null, config: { presetId: 'p1' } },
+    });
+    await getMockCommand('start_monitoring')?.mockRejectedValueOnce({
+      kind: 'sessionExpired',
+      message: 'ログイン状態の有効期限が切れました。ログインし直してください。',
+    });
+
+    await fillLogin();
+    await $('//button[normalize-space()="今すぐ監視を始める"]').click();
+
+    await expect($('#login-username')).toBeDisplayed();
+    const errorText = await $('#login-error').getText();
+    expect(errorText).toContain('ログイン状態の有効期限が切れました');
+  });
+
+  it('自動開始でログイン状態の失効を受けるとログイン画面へ戻り、再試行しない', async () => {
+    await browser.url('/');
+    const now = Date.now();
+    const eventStart = new Date(now + 2 * 60_000).toISOString();
+    await mockCommands({
+      login: { success: true, user: E2E_USER },
+      get_config: { theme: 'light', selectedPresetId: 'p1' },
+      get_presets: [
+        {
+          id: 'p1',
+          label: 'E2Eイベント',
+          groupId: 'g1',
+          groupName: 'E2E',
+          schedule: { kind: 'once', startsAt: eventStart },
+        },
+      ],
+      get_api_budget_estimate: {
+        estimatedRequests: 0,
+        shouldWarn: false,
+        eventStart,
+        monitorStart: new Date(now - 60_000).toISOString(),
+        monitorEnd: new Date(now + 4 * 60_000).toISOString(),
+      },
+      get_monitor_status: { state: 'Idle', stopReason: null, config: null },
+    });
+    const startMock = getMockCommand('start_monitoring');
+    await startMock?.mockRejectedValueOnce({
+      kind: 'sessionExpired',
+      message: 'ログイン状態の有効期限が切れました。ログインし直してください。',
+    });
+
+    await fillLogin();
+
+    await $('#login-error').waitForDisplayed();
+    expect(await $('#login-error').getText()).toContain('ログイン状態の有効期限が切れました');
+    await expect($('#login-username')).toBeDisplayed();
+    await startMock?.update();
+    expect(startMock?.mock.calls.length).toBe(1);
+  });
+
   it('2FAを取り消してログインに戻れる', async () => {
     await browser.url('/');
     await mockCommands({

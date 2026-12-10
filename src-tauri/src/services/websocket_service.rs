@@ -58,10 +58,6 @@ impl LocationTracker {
         }
     }
 
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
     /// 接続・切断で世代を進め、旧世代の受信値を無効化する。
     pub fn next_generation(&mut self) {
         self.generation += 1;
@@ -174,9 +170,7 @@ impl WebsocketService {
 
     async fn log(&self, event: LogEvent) {
         if let Some(log_writer) = &self.log_writer {
-            if let Ok(mut writer) = log_writer.try_lock() {
-                let _ = writer.log(event);
-            }
+            let _ = log_writer.lock().await.log(event);
         }
     }
 
@@ -188,16 +182,8 @@ impl WebsocketService {
         *self.connected.read().await
     }
 
-    pub async fn get_last_location(&self) -> Option<String> {
-        self.tracker.read().await.latest_location()
-    }
-
     pub async fn get_last_error(&self) -> Option<String> {
         self.last_error.read().await.clone()
-    }
-
-    pub async fn current_generation(&self) -> u64 {
-        self.tracker.read().await.generation()
     }
 
     /// 成功判定：現世代の接続で起動要求の送出以後に受信した本人の `location` が対象と一致。
@@ -294,9 +280,7 @@ impl WebsocketService {
 
             let write_log = |event: LogEvent, log_writer: Option<Arc<Mutex<LogWriter>>>| async move {
                 if let Some(log_writer) = log_writer {
-                    if let Ok(mut writer) = log_writer.try_lock() {
-                        let _ = writer.log(event);
-                    }
+                    let _ = log_writer.lock().await.log(event);
                 }
             };
 
@@ -432,9 +416,7 @@ async fn handle_text_message(
         let log_writer = log_writer.clone();
         async move {
             if let Some(log_writer) = log_writer {
-                if let Ok(mut writer) = log_writer.try_lock() {
-                    let _ = writer.log(event);
-                }
+                let _ = log_writer.lock().await.log(event);
             }
         }
     };

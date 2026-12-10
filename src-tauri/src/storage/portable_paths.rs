@@ -178,10 +178,6 @@ impl PortablePaths {
             let _ = std::fs::remove_file(path);
         }
     }
-
-    pub fn cache_file(&self, name: &str) -> PathBuf {
-        self.cache_dir().join(format!("{}.json", name))
-    }
 }
 
 #[cfg(test)]
