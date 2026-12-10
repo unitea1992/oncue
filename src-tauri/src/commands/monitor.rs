@@ -405,6 +405,18 @@ mod tests {
     use tempfile::TempDir;
 
     #[tokio::test]
+    async fn missing_memory_session_is_reported_as_session_expired() {
+        // 監視側で失効を破棄した後の開始。画面をログインへ戻すため専用エラーにする。
+        let dir = TempDir::new().expect("tempdir");
+        let state = AppState::new_with_base_dir(dir.path()).expect("state");
+
+        assert!(matches!(
+            prepare_authenticated_client(&state).await,
+            Err(AppError::SessionExpired)
+        ));
+    }
+
+    #[tokio::test]
     async fn debug_commands_reject_when_debug_mode_is_disabled() {
         let dir = TempDir::new().expect("tempdir");
         let state = AppState::new_with_base_dir(dir.path()).expect("state");

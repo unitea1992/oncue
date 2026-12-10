@@ -559,7 +559,8 @@ impl SdkAuthClient {
 
     /// メモリCookieで/auth/userを1回解決する。Jar副作用のためauth_opで統一する。
     /// 2FA未完了の保留Cookieを確立済みセッションと誤認しないよう、auth_op→cached_user順で検証する。
-    /// 401はサーバー側の失効なので、メモリ・保存・HTTP側のセッションを捨てて `SessionExpired` を返す。
+    /// 401と2FAの再要求はサーバー側の失効なので、メモリ・保存・HTTP側のセッションを捨てて
+    /// `SessionExpired` を返す。
     pub async fn get_current_user_from_memory(
         &self,
         http_client: &Arc<Mutex<HttpClient>>,
@@ -576,7 +577,10 @@ impl SdkAuthClient {
                 *self.cached_user.lock().await = Some(current.clone());
                 Ok(Some(current))
             }
-            Ok(vrchatapi::models::CurrentUserLoginResponse::RequiresTwoFactorAuth(_)) => Ok(None),
+            Ok(vrchatapi::models::CurrentUserLoginResponse::RequiresTwoFactorAuth(_)) => {
+                self.discard_expired_session(http_client).await;
+                Err(AppError::SessionExpired)
+            }
             Err(e) if is_unauthorized(&e) => {
                 self.discard_expired_session(http_client).await;
                 Err(AppError::SessionExpired)
@@ -1074,25 +1078,31 @@ mod tests {
     const UNAUTHORIZED: &str = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
 
     #[tokio::test]
-    async fn cookie_401_discards_memory_saved_and_http_session() {
-        let (base_url, server) = spawn_scripted_http_server(vec![UNAUTHORIZED]).await;
-        let (client, _temp) = create_test_client();
-        client.set_test_base_path(base_url).await;
-        client.set_test_established_session("expired_cookie").await;
-        let http = Arc::new(tokio::sync::Mutex::new(HttpClient::new().unwrap()));
-        http.lock()
-            .await
-            .with_auth_cookie("expired_cookie")
-            .unwrap();
+    async fn cookie_rejection_discards_memory_saved_and_http_session() {
+        let requires_two_factor = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 34\r\nConnection: close\r\n\r\n{\"requiresTwoFactorAuth\":[\"totp\"]}";
+        for response in [UNAUTHORIZED, requires_two_factor] {
+            let (base_url, server) = spawn_scripted_http_server(vec![response]).await;
+            let (client, _temp) = create_test_client();
+            client.set_test_base_path(base_url).await;
+            client.set_test_established_session("expired_cookie").await;
+            let http = Arc::new(tokio::sync::Mutex::new(HttpClient::new().unwrap()));
+            http.lock()
+                .await
+                .with_auth_cookie("expired_cookie")
+                .unwrap();
 
-        let result = client.get_current_user_from_memory(&http).await;
+            let result = client.get_current_user_from_memory(&http).await;
 
-        assert!(matches!(result, Err(AppError::SessionExpired)));
-        assert_eq!(client.current_auth_cookie(), None);
-        assert!(client.cached_user().await.is_none());
-        assert!(!client.session_store.exists());
-        assert!(!http.lock().await.has_cookies());
-        server.await.unwrap();
+            assert!(
+                matches!(result, Err(AppError::SessionExpired)),
+                "{response}"
+            );
+            assert_eq!(client.current_auth_cookie(), None);
+            assert!(client.cached_user().await.is_none());
+            assert!(!client.session_store.exists());
+            assert!(!http.lock().await.has_cookies());
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
