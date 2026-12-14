@@ -30,7 +30,7 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@puppeteer/browsers": "^3.3.1",
+    "@puppeteer/browsers": "^3.3.2",
     "@tauri-apps/cli": "^2",
     "@types/mocha": "^10",
     "@types/react": "^19.3.3",
@@ -45,7 +45,7 @@
     "chromedriver": "^152.0.0",
     "start-server-and-test": "^2",
     "typescript": "^7.0.2",
-    "vite": "^8.4.1"
+    "vite": "^8.4.2"
   },
   "allowScripts": {
     "chromedriver@152.0.3": true
