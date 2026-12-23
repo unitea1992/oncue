@@ -30,10 +30,10 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@puppeteer/browsers": "^3.3.1",
+    "@puppeteer/browsers": "^3.3.3",
     "@tauri-apps/cli": "^2",
     "@types/mocha": "^10",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "@wdio/cli": "^9",
@@ -44,8 +44,8 @@
     "@wdio/tauri-service": "^1",
     "chromedriver": "^152.0.0",
     "start-server-and-test": "^2",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.1"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   },
   "allowScripts": {
     "chromedriver@152.0.3": true
