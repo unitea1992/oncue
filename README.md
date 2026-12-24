@@ -101,7 +101,7 @@ UIテスト（Layer A）は、Rust側を使わずブラウザ上で画面だけ�
 
 ### CI
 
-GitHub Actions はすべて GitHub ホストランナーで動き、secrets は使いません。
+GitHub Actions はすべて GitHub ホストランナーで動きます。独自シークレットの事前設定は不要で、配布・起動確認ワークフローで GitHub Actions 自動発行の `GITHUB_TOKEN` のみ使います。
 
 | ワークフロー | 起動条件 | 内容 |
 |---|---|---|
@@ -112,6 +112,8 @@ GitHub Actions はすべて GitHub ホストランナーで動き、secrets は�
 | `配布: 起動確認（Windows）` | 配布ビルドの完了後 / 手動 | 配布ビルドが作った exe を起動し、ログイン画面が出るところまでを確認します |
 
 依存の更新（Dependabot）は、npm・Cargo・Actions ごとに minor と patch を週1件の PR にまとめます。
+
+なお、`package.json` の `allowScripts` にある `chromedriver@<版>` はパッチ版まで固定しているため、依存更新で `chromedriver` の版が上がると固定値と食い違い、`npm ci` でインストールスクリプトがスキップされます（`npm warn install-scripts`）。GitHub ホストランナーでは `CHROMEWEBDRIVER` を優先するため表面化しにくいものの、`node_modules/.bin/chromedriver` を使う手元の `npm run test:ui` や `CHROMEWEBDRIVER` が無い環境では失敗するおそれがあります。`chromedriver` を更新したときは、`npm install-scripts approve chromedriver` で承認対象を新しい版へ書き換え、`npm install-scripts ls` で未承認スクリプトを確認してください。
 
 ### バージョンとリリース
 
