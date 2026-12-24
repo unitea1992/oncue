@@ -24,6 +24,8 @@ updates:
       time: "09:00"
       timezone: "Asia/Tokyo"
     open-pull-requests-limit: 5
+    # chromedriver 更新時は package.json の allowScripts 固定値と食い違うため、
+    # `npm install-scripts approve chromedriver` で新版を承認する（README.md「CI」参照）
     # minor / patch は1件の PR にまとめる (PR ごとの CI を減らし、react と react-dom のような組を揃える)
     groups:
       minor-and-patch:
