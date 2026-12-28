@@ -49,7 +49,7 @@ describe('layout (Layer A)', () => {
           label: 'E2Eイベント',
           groupId: 'g1',
           groupName: 'E2E',
-          schedule: { kind: 'once', startsAt: '2026-12-24T10:00:00.000Z' },
+          schedule: { kind: 'once', startsAt: new Date(Date.now() + 24 * 60 * 60_000).toISOString() },
         },
       ],
       get_api_budget_estimate: null,
